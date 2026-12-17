@@ -1,0 +1,10 @@
+node_modules/
+cache/
+*.bak
+*.log
+__pycache__/
+.DS_Store
+tls_markdown_scraper.py
+_backup_pre_cleanup/
+.cloakbrowser/
+
