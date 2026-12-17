@@ -1,6 +1,5 @@
 // Keyless CloakBrowser (0.6.5) direct-CDP Turnstile solver (low RAM for 512MB Render containers)
 const fs = require('node:fs');
-const path = require('node:path');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 
@@ -84,7 +83,7 @@ async function moveAndClick(cdp, sessionId, cx, cy) {
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
-  const maxWaitSec = Number(options.maxWaitSec || 22);
+  const maxWaitSec = Number(options.maxWaitSec || 35);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
@@ -162,10 +161,24 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Network.enable', {}, sessionId);
 
+    cdp.on('Runtime.consoleAPICalled', (ev) => {
+      const txt = (ev.args || []).map(a => a.value ?? a.description ?? '').join(' ');
+      if (txt.includes('[TS]') || ev.type === 'error') {
+        console.log(`[CloakBrowser Console:${ev.type}] ${txt}`);
+      }
+    });
+    cdp.on('Network.responseReceived', (ev) => {
+      const st = ev.response && ev.response.status;
+      const u = ev.response && ev.response.url;
+      if (st >= 400 && u && u.includes('cloudflare')) {
+        console.log(`[CloakBrowser HTTP ${st}] ${u.slice(0, 120)}`);
+      }
+    });
+
     const normalizedTarget = targetUrl.replace(/\/$/, '');
 
     if (useBlank && sitekey) {
-      const harnessHtml = `<!doctype html><html><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.onTs=function(){var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){document.getElementById("tok").value=t;}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
+      const harnessHtml = `<!doctype html><html><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.onTs=function(){console.log("[TS] api_loaded");var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){console.log("[TS] callback len="+t.length);document.getElementById("tok").value=t;},"error-callback":function(e){console.log("[TS] error="+e);},"expired-callback":function(){console.log("[TS] expired");},"timeout-callback":function(){console.log("[TS] timeout");},"unsupported-callback":function(){console.log("[TS] unsupported");}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
       const harnessB64 = Buffer.from(harnessHtml, 'utf8').toString('base64');
 
       await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, sessionId);
@@ -244,8 +257,11 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       }
 
       if (state.rect && state.rect.w > 20 && state.rect.h > 20) {
-        if (seenAt === null) seenAt = sec;
-        if (sec - seenAt >= 1 && sec - lastClick >= 8) {
+        if (seenAt === null) {
+          seenAt = sec;
+          console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${sec + 1}s`);
+        }
+        if (sec - seenAt >= 3 && sec - lastClick >= 10) {
           const cx = state.rect.x + 28;
           const cy = state.rect.y + state.rect.h / 2;
           console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
