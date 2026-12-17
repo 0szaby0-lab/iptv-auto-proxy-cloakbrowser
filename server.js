@@ -195,10 +195,14 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
     return process.env.TURNSTILE_TOKEN;
   }
 
-  // 1. CloakBrowser (~0.6.5, kulcs nélküli böngészős megoldó)
+  // 1. CloakBrowser (~0.6.5, kulcs nélküli alacsony memóriás CDP megoldó)
   try {
     console.log(`[*] Turnstile token lekérése (CloakBrowser 0.6.5, sitekey: ${sitekey.substring(0, 12)}...)...`);
-    const cbToken = await solveTurnstileWithCloakBrowser(targetUrl);
+    let cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true });
+    if (!cbToken && targetUrl === TARGET_URL) {
+      console.log(`[*] Turnstile újrakezdése teljes oldallal (fallback)...`);
+      cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: false });
+    }
     if (cbToken && cbToken.length > 10) {
       console.log(`[+] CloakBrowser sikeres! Token: ${cbToken.substring(0, 25)}...`);
       return cbToken;
@@ -1064,6 +1068,7 @@ function loadEpgMeta() {
 }
 
 async function refreshEpgCache(force = false) {
+  if (isRegistering) return loadEpgMeta();
   if (epgFetchPromise) return epgFetchPromise;
 
   epgFetchPromise = (async () => {
@@ -1465,7 +1470,6 @@ function scheduleNextCycle(delayMs) {
 
 app.listen(PORT, async () => {
   console.log(`[*] server running on port ${PORT}`);
-  refreshEpgCache();
   setInterval(() => { refreshEpgCache(true); }, 3 * 3600000);
 
   const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
@@ -1473,6 +1477,7 @@ app.listen(PORT, async () => {
   const msUntilNext = cycleTargetMs - Date.now();
 
   if (activeCreds.username && activeCreds.password && msUntilNext > 60000) {
+    refreshEpgCache();
     scheduleNextCycle(msUntilNext);
   } else {
     console.log(`[*] Nincs érvényes vagy 22 órán belüli fiók betöltve, generálás 5 mp múlva...`);

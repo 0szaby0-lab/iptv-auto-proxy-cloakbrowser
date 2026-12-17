@@ -75,4 +75,4 @@ COPY --from=builder /build/cfsolve/profiles /app/profiles
 ENV PORT=3000
 EXPOSE 3000
 
-CMD ["node", "--max-old-space-size=256", "server.js"]
+CMD ["node", "--max-old-space-size=96", "server.js"]
