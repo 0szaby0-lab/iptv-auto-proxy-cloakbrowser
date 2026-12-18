@@ -108,8 +108,19 @@ function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function sleep(ms, signal = null) {
+  if (signal && signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function httpRequest(url, options = {}) {
@@ -188,8 +199,10 @@ function httpRequest(url, options = {}) {
   });
 }
 
-// ─── Cloudflare Turnstile Token Lekérés (CloakBrowser / cfsolve Rust / solve_turnstile.py / Env) ───
-async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN3ovuTvtx0lnr', action = null) {
+// ─── Cloudflare Turnstile Token Lekérés (CloakBrowser / Env / opcionális tartalék) ───
+async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN3ovuTvtx0lnr', action = null, signal = null) {
+  if (signal && signal.aborted) return null;
+
   if (process.env.TURNSTILE_TOKEN && sitekey === '0x4AAAAAAGBN3ovuTvtx0lnr') {
     console.log(`[Turnstile] Kézi token betöltve: ${process.env.TURNSTILE_TOKEN.substring(0, 15)}...`);
     return process.env.TURNSTILE_TOKEN;
@@ -198,10 +211,10 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
   // 1. CloakBrowser (~0.6.5, kulcs nélküli alacsony memóriás CDP megoldó)
   try {
     console.log(`[*] Turnstile token lekérése (CloakBrowser 0.6.5, sitekey: ${sitekey.substring(0, 12)}...)...`);
-    let cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true });
-    if (!cbToken && targetUrl === TARGET_URL) {
+    let cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true, signal });
+    if (!cbToken && !(signal && signal.aborted) && targetUrl === TARGET_URL) {
       console.log(`[*] Turnstile újrakezdése teljes oldallal (fallback)...`);
-      cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: false });
+      cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: false, signal });
     }
     if (cbToken && cbToken.length > 10) {
       console.log(`[+] CloakBrowser sikeres! Token: ${cbToken.substring(0, 25)}...`);
@@ -211,85 +224,91 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
     console.log(`[-] CloakBrowser hiba: ${err.message}`);
   }
 
-  // 2. Rust cfsolve tartalék (ha jelen van a bináris)
-  const cfsolveBin = path.join(__dirname, 'cfsolve');
-  if (fs.existsSync(cfsolveBin)) {
-    const profilePath = path.join(__dirname, 'profiles', 'safari-26-ios.json');
-    const tmpDir = path.join('/tmp', `cfs_${Date.now()}_${Math.random().toString(36).slice(2)}`);
-    console.log(`[*] Turnstile token lekérése (cfsolve Rust fallback, sitekey: ${sitekey.substring(0, 12)}...)...`);
-    try {
-      const token = await new Promise((resolve) => {
-        const args = [
-          '--page', targetUrl,
-          tmpDir,
-          '--solve',
-          '--sitekey', sitekey,
-          '--blank-page',
-          '--fingerprint', profilePath
-        ];
-        if (action) {
-          args.push('--action', action);
-        }
-        execFile(cfsolveBin, args, { timeout: 120000 }, (error, stdout, stderr) => {
-          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
-          if (error) {
-            console.log(`[-] cfsolve hiba: ${error.message}`);
-            if (stderr) console.log(`[-] cfsolve stderr: ${stderr.trim()}`);
-            return resolve(null);
-          }
-          const out = (stdout || '').trim();
-          const tokenMatch = out.match(/[0-9]\.[A-Za-z0-9_\-\.]{50,}/);
-          if (tokenMatch) {
-            console.log(`[+] cfsolve sikeres! Token: ${tokenMatch[0].substring(0, 25)}...`);
-            return resolve(tokenMatch[0]);
-          }
-          if (out.length > 50) {
-            console.log(`[+] cfsolve nyers token: ${out.substring(0, 25)}...`);
-            return resolve(out);
-          }
-          console.log(`[-] cfsolve nem adott vissza érvényes tokent: ${out}`);
-          resolve(null);
-        });
-      });
-      if (token) return token;
-    } catch (err) {
-      console.log(`[-] cfsolve kivétel: ${err.message}`);
-    }
-  }
+  if (signal && signal.aborted) return null;
 
-  // 3. Python fallback (solve_turnstile.py)
-  const scriptPath = path.join(__dirname, 'solve_turnstile.py');
-  if (fs.existsSync(scriptPath)) {
-    try {
-      console.log(`[*] Turnstile token lekérése (solve_turnstile.py fallback)...`);
-      const token = await new Promise((resolve) => {
-        const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
-        execFile(pyCmd, [scriptPath, targetUrl], { timeout: 120000 }, (error, stdout, stderr) => {
-          if (error) {
-            console.log(`[-] Python solver: ${error.message}`);
-            return resolve(null);
+  if (process.env.ENABLE_LEGACY_FALLBACKS === 'true') {
+    // 2. Rust cfsolve tartalék (csak ha külön engedélyezve van)
+    const cfsolveBin = path.join(__dirname, 'cfsolve');
+    if (fs.existsSync(cfsolveBin)) {
+      const profilePath = path.join(__dirname, 'profiles', 'safari-26-ios.json');
+      const tmpDir = path.join('/tmp', `cfs_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+      console.log(`[*] Turnstile token lekérése (cfsolve Rust fallback, sitekey: ${sitekey.substring(0, 12)}...)...`);
+      try {
+        const token = await new Promise((resolve) => {
+          const args = [
+            '--page', targetUrl,
+            tmpDir,
+            '--solve',
+            '--sitekey', sitekey,
+            '--blank-page',
+            '--fingerprint', profilePath
+          ];
+          if (action) {
+            args.push('--action', action);
           }
-          try {
-            const lines = (stdout || '').split('\n');
-            let jsonLine = lines.find(l => l.includes('__TURNSTILE_JSON__:'));
-            if (jsonLine) {
-              jsonLine = jsonLine.substring(jsonLine.indexOf('__TURNSTILE_JSON__:') + '__TURNSTILE_JSON__:'.length).trim();
-              const parsed = JSON.parse(jsonLine);
-              if (parsed.ok && parsed.token) return resolve(parsed.token);
+          execFile(cfsolveBin, args, { timeout: 120000 }, (error, stdout, stderr) => {
+            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+            if (error) {
+              console.log(`[-] cfsolve hiba: ${error.message}`);
+              if (stderr) console.log(`[-] cfsolve stderr: ${stderr.trim()}`);
+              return resolve(null);
             }
-          } catch (e) {}
-          resolve(null);
+            const out = (stdout || '').trim();
+            const tokenMatch = out.match(/[0-9]\.[A-Za-z0-9_\-\.]{50,}/);
+            if (tokenMatch) {
+              console.log(`[+] cfsolve sikeres! Token: ${tokenMatch[0].substring(0, 25)}...`);
+              return resolve(tokenMatch[0]);
+            }
+            if (out.length > 50) {
+              console.log(`[+] cfsolve nyers token: ${out.substring(0, 25)}...`);
+              return resolve(out);
+            }
+            console.log(`[-] cfsolve nem adott vissza érvényes tokent: ${out}`);
+            resolve(null);
+          });
         });
-      });
-      if (token) return token;
-    } catch (e) {}
+        if (token) return token;
+      } catch (err) {
+        console.log(`[-] cfsolve kivétel: ${err.message}`);
+      }
+    }
+
+    // 3. Python fallback (solve_turnstile.py)
+    const scriptPath = path.join(__dirname, 'solve_turnstile.py');
+    if (fs.existsSync(scriptPath)) {
+      try {
+        console.log(`[*] Turnstile token lekérése (solve_turnstile.py fallback)...`);
+        const token = await new Promise((resolve) => {
+          const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
+          execFile(pyCmd, [scriptPath, targetUrl], { timeout: 120000 }, (error, stdout, stderr) => {
+            if (error) {
+              console.log(`[-] Python solver: ${error.message}`);
+              return resolve(null);
+            }
+            try {
+              const lines = (stdout || '').split('\n');
+              let jsonLine = lines.find(l => l.includes('__TURNSTILE_JSON__:'));
+              if (jsonLine) {
+                jsonLine = jsonLine.substring(jsonLine.indexOf('__TURNSTILE_JSON__:') + '__TURNSTILE_JSON__:'.length).trim();
+                const parsed = JSON.parse(jsonLine);
+                if (parsed.ok && parsed.token) return resolve(parsed.token);
+              }
+            } catch (e) {}
+            resolve(null);
+          });
+        });
+        if (token) return token;
+      } catch (e) {}
+    }
   }
 
   return null;
 }
 
 // ─── Gyors HTTP + TLS Ujjlenyomat Regisztráció (Böngészőmentes) ───
-async function doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app) {
+async function doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal = null) {
+  if (signal && signal.aborted) return { success: false, code: 'aborted' };
+
   const email = mailAccount.address;
   const fullName = `${firstName} ${lastName}`;
 
@@ -308,7 +327,8 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
   const getCookieHeader = () => Object.entries(cookieJar).map(([k, v]) => `${k}=${v}`).join('; ');
 
   console.log(`[*] Cloudflare Turnstile token keresése...`);
-  const turnstileToken = await getTurnstileToken();
+  const turnstileToken = await getTurnstileToken(TARGET_URL, '0x4AAAAAAGBN3ovuTvtx0lnr', null, signal);
+  if (signal && signal.aborted) return { success: false, code: 'aborted' };
 
   const randomClientIp = `${Math.floor(Math.random() * 150 + 50)}.${Math.floor(Math.random() * 250 + 2)}.${Math.floor(Math.random() * 250 + 2)}.${Math.floor(Math.random() * 250 + 2)}`;
 
@@ -353,9 +373,10 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
     const pollIntervalMs = 5000;
     const startTime = Date.now();
 
-    while (Date.now() - startTime < maxWaitMs) {
+    while (!(signal && signal.aborted) && (Date.now() - startTime < maxWaitMs)) {
       console.log(`[*] Email fiók ellenőrzése... (${Math.round((Date.now() - startTime) / 1000)}s)`);
-      await sleep(pollIntervalMs);
+      await sleep(pollIntervalMs, signal);
+      if (signal && signal.aborted) return { success: false, code: 'aborted' };
 
       try {
         const messages = await checkInbox(mailAccount);
@@ -495,9 +516,11 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
 const SMAILPRO_SITEKEY = '0x4AAAAAAABIS_gEec2IwOhI';
 const SMAILPRO_URL = 'https://smailpro.com/temporary-email';
 
-async function generateSmailProAccount() {
+async function generateSmailProAccount(signal = null) {
+  if (signal && signal.aborted) return null;
   console.log(`[*] SmailPro Gmail fiók igénylése...`);
-  const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto');
+  const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto', signal);
+  if (signal && signal.aborted) return null;
   if (!tsToken) {
     console.log(`[-] Nem sikerült Turnstile tokent szerezni a SmailPro-hoz`);
     return null;
@@ -641,12 +664,14 @@ async function deleteSmailProAccount(account) {
 
 // ─── temp email (SmailPro Gmail pool) ─────────────────────────────
 
-async function createTempMailAccount() {
+async function createTempMailAccount(signal = null) {
   for (let retry = 1; retry <= 3; retry++) {
-    const smailAcc = await generateSmailProAccount();
+    if (signal && signal.aborted) return null;
+    const smailAcc = await generateSmailProAccount(signal);
     if (smailAcc) return smailAcc;
+    if (signal && signal.aborted) return null;
     console.log(`[-] SmailPro próbálkozás retry ${retry}/3...`);
-    await sleep(2000 * retry);
+    await sleep(2000 * retry, signal);
   }
   return null;
 }
@@ -673,20 +698,26 @@ async function readMessage(account, msgRef) {
 
 // ─── WPForms submission ──────────────────────────────────────────
 
-async function doRegistration() {
+async function doRegistration(signal = null) {
   const timestamp = new Date().toISOString();
   console.log(`\n${'='.repeat(60)}`);
   console.log(`[${timestamp}] starting registration...`);
 
   let mailAccount = null;
 
-  for (let regAttempt = 1; regAttempt <= 8; regAttempt++) {
+  for (let regAttempt = 1; regAttempt <= 6; regAttempt++) {
+    if (signal && signal.aborted) {
+      throw new Error('Registration aborted (timeout)');
+    }
     try {
-      console.log(`\n[*] Registration cycle attempt ${regAttempt}/8...`);
-      mailAccount = await createTempMailAccount();
+      console.log(`\n[*] Registration cycle attempt ${regAttempt}/6...`);
+      mailAccount = await createTempMailAccount(signal);
+      if (signal && signal.aborted) {
+        throw new Error('Registration aborted (timeout)');
+      }
       if (!mailAccount) {
-        console.log(`[-] Nem sikerült Emailnator fiókot generálni, újrapróbálás...`);
-        await sleep(3000);
+        console.log(`[-] Nem sikerült SmailPro Gmail fiókot generálni, újrapróbálás...`);
+        await sleep(3000, signal);
         continue;
       }
       let email = mailAccount.address;
@@ -705,12 +736,16 @@ async function doRegistration() {
 
       let regRes = null;
       console.log(`[*] Gyors HTTP + TLS ujjlenyomat (curl_cffi + CloakBrowser 0.6.5) regisztráció indítása...`);
-      regRes = await doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app);
+      regRes = await doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal);
+      if (signal && signal.aborted) {
+        await deleteTempMailAccount(mailAccount);
+        throw new Error('Registration aborted (timeout)');
+      }
 
-        if (!regRes || !regRes.success) {
+      if (!regRes || !regRes.success) {
         console.log(`[-] Regisztráció nem sikerült ennél a próbálkozásnál (${regRes ? regRes.code : 'unknown'}), új ciklus...`);
         await deleteTempMailAccount(mailAccount);
-        await sleep(3000);
+        await sleep(3000, signal);
         continue;
       }
 
@@ -721,7 +756,9 @@ async function doRegistration() {
       let foundCreds = false;
       let consecutivePending = 0;
       for (let pollAttempt = 1; pollAttempt <= 25; pollAttempt++) {
-        await sleep(6000);
+        if (signal && signal.aborted) break;
+        await sleep(6000, signal);
+        if (signal && signal.aborted) break;
 
         try {
           const trialHeaders = {
@@ -834,24 +871,33 @@ async function doRegistration() {
         console.log(`[+] ACTIVE CREDENTIALS JSON:\n${JSON.stringify(activeCreds, null, 2)}`);
         return true;
       } else {
-        console.log(`[-] kísérlet ${regAttempt}/8 nem adott új fiókot (pending maradt vagy nem érkezett adat).`);
-        if (regAttempt < 8) {
-          console.log(`[*] automatikusan próbálkozunk egy újabb email címmel (kísérlet ${regAttempt + 1}/8)...`);
-          await sleep(4000);
+        if (signal && signal.aborted) {
+          throw new Error('Registration aborted (timeout)');
+        }
+        console.log(`[-] kísérlet ${regAttempt}/6 nem adott új fiókot (pending maradt vagy nem érkezett adat).`);
+        if (regAttempt < 6) {
+          console.log(`[*] automatikusan próbálkozunk egy újabb email címmel (kísérlet ${regAttempt + 1}/6)...`);
+          await sleep(4000, signal);
           continue;
         }
       }
 
     } catch (err) {
+      if (signal && signal.aborted) {
+        if (mailAccount) {
+          await deleteTempMailAccount(mailAccount).catch(() => {});
+        }
+        throw err;
+      }
       console.error(`[-] registration attempt ${regAttempt} error: ${err.message}`);
       if (mailAccount) {
-        await deleteTempMailAccount(mailAccount);
+        await deleteTempMailAccount(mailAccount).catch(() => {});
       }
-      await sleep(4000);
+      await sleep(4000, signal);
     }
   }
 
-  console.error(`[-] all 8 registration attempts exhausted, keeping active trial`);
+  console.error(`[-] all 6 registration attempts exhausted, keeping active trial`);
   const retryMinutes = 10;
   const retryTime = new Date(Date.now() + retryMinutes * 60000);
   nextRegistrationTime = retryTime;
@@ -1237,7 +1283,7 @@ app.get('/status', (req, res) => {
 });
 
 app.get('/trigger', async (req, res) => {
-  if (isRegistering && (Date.now() - registrationStartedAt < 10 * 60 * 1000)) {
+  if (isRegistering && (Date.now() - registrationStartedAt < 12 * 60 * 1000)) {
     return res.json({ status: 'already_running', message: 'A regisztrációs folyamat már fut a háttérben. Kövesd a /logs végponton.' });
   }
   res.json({ status: 'started', message: 'Regisztráció manuálisan elindítva. Kövesd a /logs végponton.' });
@@ -1416,24 +1462,45 @@ app.get('/:user/:pass/:stream', (req, res, next) => {
 });
 
 
+const OVERALL_REG_TIMEOUT_MS = 12 * 60 * 1000;
 let isRegistering = false;
 let registrationStartedAt = 0;
+let activeRegController = null;
 async function runRegistration() {
-  if (isRegistering && (Date.now() - registrationStartedAt < 10 * 60 * 1000)) {
+  if (isRegistering && (Date.now() - registrationStartedAt < OVERALL_REG_TIMEOUT_MS)) {
     console.log(`[*] regisztráció már folyamatban van, párhuzamos hívás kihagyva`);
     return false;
   }
   if (isRegistering) {
-    console.log(`[!] Előző regisztráció beragadt >10 perce, zárolás feloldása!`);
+    console.log(`[!] Előző regisztráció beragadt >12 perce, megszakítás és zárolás feloldása!`);
+    if (activeRegController) {
+      try { activeRegController.abort(new Error('Stale lock override')); } catch {}
+    }
   }
   isRegistering = true;
   registrationStartedAt = Date.now();
+  const controller = new AbortController();
+  activeRegController = controller;
+  let timedOut = false;
+  const overallTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('Registration overall timeout (12m)'));
+  }, OVERALL_REG_TIMEOUT_MS);
   try {
-    return await Promise.race([
-      doRegistration(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Registration overall timeout (10m)')), 10 * 60 * 1000))
-    ]);
+    return await doRegistration(controller.signal);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Registration overall timeout (12m)');
+    }
+    throw err;
   } finally {
+    clearTimeout(overallTimer);
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+    if (activeRegController === controller) {
+      activeRegController = null;
+    }
     isRegistering = false;
   }
 }

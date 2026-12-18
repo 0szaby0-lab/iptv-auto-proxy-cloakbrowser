@@ -92,7 +92,7 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 10;
+  const steps = 5;
   for (let s = 1; s <= steps; s++) {
     if (isAborted()) return;
     const t = s / steps;
@@ -111,11 +111,17 @@ async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
-  const maxWallMs = Number(options.maxWallMs || 80000);
+  const signal = options.signal || null;
+  const maxWallMs = Number(options.maxWallMs || 90000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
     : process.env.CB_HEADLESS !== 'false';
+
+  if (signal && signal.aborted) {
+    console.log(`[CloakBrowser] Indítás kihagyva: a folyamat megszakítva.`);
+    return null;
+  }
 
   if (!process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING) {
     process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING = '1';
@@ -158,7 +164,17 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
   let chromeExited = false;
   let timedOut = false;
   const startedAt = Date.now();
-  const isAborted = () => chromeExited || timedOut || (Date.now() - startedAt > maxWallMs);
+  const isAborted = () => chromeExited || timedOut || Boolean(signal && signal.aborted) || (Date.now() - startedAt > maxWallMs);
+
+  const onExternalAbort = () => {
+    timedOut = true;
+    console.log(`[CloakBrowser] Külső megszakítás (timeout/abort), Chrome leállítása...`);
+    if (cdp) cdp.close();
+    try { proc.kill('SIGKILL'); } catch {}
+  };
+  if (signal) {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
 
   const watchdog = setTimeout(() => {
     timedOut = true;
@@ -282,6 +298,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     let seenAtMs = null;
     let lastClickMs = 0;
     let lastTsStatus = '';
+    let errSinceMs = null;
 
     while (!isAborted()) {
       await new Promise(r => setTimeout(r, 1000));
@@ -305,7 +322,8 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       let state;
       try { state = JSON.parse(raw); } catch { continue; }
 
-      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      const now = Date.now();
+      const elapsedSec = Math.round((now - startedAt) / 1000);
       if (state.st && state.st !== lastTsStatus) {
         lastTsStatus = state.st;
         if (state.st !== 'init' && state.st !== 'api_loaded') {
@@ -318,15 +336,24 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
         return state.tok;
       }
 
-      const now = Date.now();
+      if (state.st && (state.st.startsWith('err:') || state.st === 'unsupported')) {
+        if (errSinceMs === null) errSinceMs = now;
+        else if (now - errSinceMs >= 7000) {
+          console.log(`[CloakBrowser] Turnstile tartós hiba (${state.st} @ ${elapsedSec}s), korai kilépés...`);
+          return null;
+        }
+      } else {
+        errSinceMs = null;
+      }
+
       if (state.rect && state.rect.w > 20 && state.rect.h > 20) {
         if (seenAtMs === null) {
           seenAtMs = now;
           console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
         }
-        if (now - seenAtMs >= 3000 && now - lastClickMs >= 22000) {
-          const cx = state.rect.x + 28;
-          const cy = state.rect.y + state.rect.h / 2;
+        if (now - seenAtMs >= 3500 && now - lastClickMs >= 16000) {
+          const cx = state.rect.x + 25 + Math.random() * 6;
+          const cy = state.rect.y + state.rect.h / 2 + (Math.random() - 0.5) * 4;
           console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
           await moveAndClick(cdp, sessionId, cx, cy, isAborted);
           lastClickMs = Date.now();
@@ -341,6 +368,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     return null;
   } finally {
     clearTimeout(watchdog);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
     if (cdp) cdp.close();
     try { proc.kill('SIGKILL'); } catch {}
     await new Promise(r => setTimeout(r, 300));
