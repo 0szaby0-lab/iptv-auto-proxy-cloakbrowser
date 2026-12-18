@@ -92,14 +92,14 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 3;
+  const steps = 10;
   for (let s = 1; s <= steps; s++) {
     if (isAborted()) return;
     const t = s / steps;
     const x = startX + (cx - startX) * t;
     const y = startY + (cy - startY) * t;
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 20000);
-    await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => setTimeout(r, 15 + Math.floor(Math.random() * 10)));
   }
   if (isAborted()) return;
   await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
@@ -111,7 +111,7 @@ async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
-  const maxWallMs = Number(options.maxWallMs || 55000);
+  const maxWallMs = Number(options.maxWallMs || 80000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
@@ -227,7 +227,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     const normalizedTarget = targetUrl.replace(/\/$/, '');
 
     if (useBlank && sitekey) {
-      const harnessHtml = `<!doctype html><html><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.onTs=function(){console.log("[TS] api_loaded");var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){console.log("[TS] callback len="+t.length);document.getElementById("tok").value=t;},"error-callback":function(e){console.log("[TS] error="+e);},"expired-callback":function(){console.log("[TS] expired");},"timeout-callback":function(){console.log("[TS] timeout");},"unsupported-callback":function(){console.log("[TS] unsupported");}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
+      const harnessHtml = `<!doctype html><html><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.__tsStatus="init";window.onTs=function(){window.__tsStatus="api_loaded";var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){window.__tsStatus="solved";document.getElementById("tok").value=t;},"error-callback":function(e){window.__tsStatus="err:"+e;},"expired-callback":function(){window.__tsStatus="expired";},"timeout-callback":function(){window.__tsStatus="timeout";},"unsupported-callback":function(){window.__tsStatus="unsupported";}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
       const harnessB64 = Buffer.from(harnessHtml, 'utf8').toString('base64');
 
       await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, sessionId);
@@ -256,7 +256,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       }, sessionId);
     }
 
-    await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 10000);
+    await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 15000);
     await new Promise(r => setTimeout(r, 1500));
 
     if (!useBlank && !isAborted()) {
@@ -281,6 +281,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
 
     let seenAtMs = null;
     let lastClickMs = 0;
+    let lastTsStatus = '';
 
     while (!isAborted()) {
       await new Promise(r => setTimeout(r, 1000));
@@ -294,7 +295,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
           const tok = a.length > 10 ? a : (b.length > 10 ? b : (w.length > 10 ? w : ''));
           const box = document.querySelector('#ivl-ts-box, .cf-turnstile, [data-sitekey]');
           const r = box ? box.getBoundingClientRect() : null;
-          return JSON.stringify({ tok, rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null });
+          return JSON.stringify({ tok, st: window.__tsStatus || '', rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null });
         })()`
       }, sessionId).catch(() => null);
 
@@ -305,6 +306,13 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       try { state = JSON.parse(raw); } catch { continue; }
 
       const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      if (state.st && state.st !== lastTsStatus) {
+        lastTsStatus = state.st;
+        if (state.st !== 'init' && state.st !== 'api_loaded') {
+          console.log(`[CloakBrowser] Turnstile állapot: ${state.st} @ ${elapsedSec}s`);
+        }
+      }
+
       if (state.tok) {
         console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${elapsedSec}s, len=${state.tok.length}).`);
         return state.tok;
@@ -316,7 +324,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
           seenAtMs = now;
           console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
         }
-        if (now - seenAtMs >= 3000 && now - lastClickMs >= 10000) {
+        if (now - seenAtMs >= 3000 && now - lastClickMs >= 22000) {
           const cx = state.rect.x + 28;
           const cy = state.rect.y + state.rect.h / 2;
           console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
