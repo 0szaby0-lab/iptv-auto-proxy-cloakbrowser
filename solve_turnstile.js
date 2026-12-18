@@ -140,8 +140,6 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     '--remote-debugging-port=0',
     '--window-size=1280,800',
     '--disable-dev-shm-usage',
-    '--disable-gpu',
-    '--in-process-gpu',
     '--disable-extensions',
     '--disable-background-networking',
     '--disable-sync',
@@ -149,7 +147,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     '--no-first-run',
     '--mute-audio',
     '--renderer-process-limit=1',
-    '--js-flags=--max-old-space-size=64',
+    '--js-flags=--max-old-space-size=96',
     'about:blank'
   ].filter(Boolean);
 
@@ -163,8 +161,9 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
   let cdp = null;
   let chromeExited = false;
   let timedOut = false;
+  let closing = false;
   const startedAt = Date.now();
-  const isAborted = () => chromeExited || timedOut || Boolean(signal && signal.aborted) || (Date.now() - startedAt > maxWallMs);
+  const isAborted = () => chromeExited || timedOut || closing || Boolean(signal && signal.aborted) || (Date.now() - startedAt > maxWallMs);
 
   const onExternalAbort = () => {
     timedOut = true;
@@ -183,10 +182,10 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     try { proc.kill('SIGKILL'); } catch {}
   }, maxWallMs + 3000);
 
-  proc.once('exit', (code) => {
+  proc.once('exit', (code, sig) => {
     chromeExited = true;
-    if (!timedOut && code !== null && code !== 0) {
-      console.log(`[CloakBrowser] Chromium váratlanul kilépett (code=${code}).`);
+    if (!timedOut && !closing && ((code !== null && code !== 0) || sig)) {
+      console.log(`[CloakBrowser] Chromium váratlanul kilépett (code=${code}, sig=${sig}).`);
     }
     if (cdp) cdp.close();
   });
@@ -243,10 +242,10 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     const normalizedTarget = targetUrl.replace(/\/$/, '');
 
     if (useBlank && sitekey) {
-      const harnessHtml = `<!doctype html><html><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.__tsStatus="init";window.onTs=function(){window.__tsStatus="api_loaded";var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){window.__tsStatus="solved";document.getElementById("tok").value=t;},"error-callback":function(e){window.__tsStatus="err:"+e;},"expired-callback":function(){window.__tsStatus="expired";},"timeout-callback":function(){window.__tsStatus="timeout";},"unsupported-callback":function(){window.__tsStatus="unsupported";}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
+      const harnessHtml = `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.__tsStatus="init";window.onTs=function(){window.__tsStatus="api_loaded";var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){window.__tsStatus="solved";document.getElementById("tok").value=t;},"error-callback":function(e){window.__tsStatus="err:"+e;},"expired-callback":function(){window.__tsStatus="expired";},"timeout-callback":function(){window.__tsStatus="timeout";},"unsupported-callback":function(){window.__tsStatus="unsupported";}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
       const harnessB64 = Buffer.from(harnessHtml, 'utf8').toString('base64');
 
-      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, sessionId);
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: `${normalizedTarget}*` }] }, sessionId);
       cdp.on('Fetch.requestPaused', async (ev) => {
         if (isAborted()) return;
         const u = ev.request.url || '';
@@ -257,10 +256,8 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
             responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
             body: harnessB64
           }, sessionId).catch(() => {});
-        } else if (u.includes('challenges.cloudflare.com')) {
-          await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId).catch(() => {});
         } else {
-          await cdp.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'Aborted' }, sessionId).catch(() => {});
+          await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId).catch(() => {});
         }
       });
     } else {
@@ -367,6 +364,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     console.log(`[CloakBrowser] Megszakadt: ${err.message}`);
     return null;
   } finally {
+    closing = true;
     clearTimeout(watchdog);
     if (signal) signal.removeEventListener('abort', onExternalAbort);
     if (cdp) cdp.close();
