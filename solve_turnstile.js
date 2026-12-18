@@ -59,7 +59,7 @@ class SimpleCdpClient {
     this.handlers.get(method).push(fn);
   }
 
-  async send(method, params = {}, sessionId = undefined, timeoutMs = 4500) {
+  async send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
     if (this.closed) throw new Error('CDP already closed');
     await this.ready;
     if (this.closed) throw new Error('CDP already closed');
@@ -92,26 +92,26 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 10;
+  const steps = 3;
   for (let s = 1; s <= steps; s++) {
     if (isAborted()) return;
     const t = s / steps;
     const x = startX + (cx - startX) * t;
     const y = startY + (cy - startY) * t;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId);
-    await new Promise(r => setTimeout(r, 14 + Math.floor(Math.random() * 10)));
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 20000);
+    await new Promise(r => setTimeout(r, 20));
   }
   if (isAborted()) return;
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
   await new Promise(r => setTimeout(r, 55));
   if (isAborted()) return;
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId);
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
 }
 
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
-  const maxWallMs = Number(options.maxWallMs || 50000);
+  const maxWallMs = Number(options.maxWallMs || 55000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
