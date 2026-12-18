@@ -1,4 +1,4 @@
-// Keyless CloakBrowser (0.6.5) direct-CDP Turnstile solver (low RAM for 512MB Render containers)
+// Keyless CloakBrowser (0.6.5) direct-CDP Turnstile solver (low RAM + hardened timeouts for Render 512MB)
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
@@ -9,21 +9,30 @@ const DEFAULT_SITEKEY = '0x4AAAAAAGBN3ovuTvtx0lnr';
 class SimpleCdpClient {
   constructor(wsUrl) {
     this.id = 0;
+    this.closed = false;
     this.pending = new Map();
     this.handlers = new Map();
     this.ws = new WebSocket(wsUrl);
     this.ready = new Promise((resolve, reject) => {
       this.ws.addEventListener('open', resolve, { once: true });
       this.ws.addEventListener('error', (err) => reject(err?.error || new Error('CDP WebSocket error')), { once: true });
+      this.ws.addEventListener('close', () => reject(new Error('CDP WebSocket closed before open')), { once: true });
+    });
+    this.ws.addEventListener('close', () => {
+      this.rejectAll(new Error('CDP WebSocket closed'));
+    });
+    this.ws.addEventListener('error', () => {
+      this.rejectAll(new Error('CDP WebSocket error'));
     });
     this.ws.addEventListener('message', (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const entry = this.pending.get(msg.id);
         this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message || 'CDP error'));
-        else resolve(msg.result);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(msg.error.message || 'CDP error'));
+        else entry.resolve(msg.result);
       } else if (msg.method) {
         const list = this.handlers.get(msg.method);
         if (list) {
@@ -35,20 +44,39 @@ class SimpleCdpClient {
     });
   }
 
+  rejectAll(err) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
   on(method, fn) {
     if (!this.handlers.has(method)) this.handlers.set(method, []);
     this.handlers.get(method).push(fn);
   }
 
-  async send(method, params = {}, sessionId = undefined) {
+  async send(method, params = {}, sessionId = undefined, timeoutMs = 4500) {
+    if (this.closed) throw new Error('CDP already closed');
     await this.ready;
+    if (this.closed) throw new Error('CDP already closed');
     const id = ++this.id;
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP timeout (${method})`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       try {
         this.ws.send(JSON.stringify(payload));
       } catch (err) {
+        clearTimeout(timer);
         this.pending.delete(id);
         reject(err);
       }
@@ -56,34 +84,34 @@ class SimpleCdpClient {
   }
 
   close() {
-    for (const { reject } of this.pending.values()) {
-      reject(new Error('CDP closed'));
-    }
-    this.pending.clear();
+    this.rejectAll(new Error('CDP closed'));
     try { this.ws.close(); } catch {}
   }
 }
 
-async function moveAndClick(cdp, sessionId, cx, cy) {
+async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 14;
+  const steps = 10;
   for (let s = 1; s <= steps; s++) {
+    if (isAborted()) return;
     const t = s / steps;
     const x = startX + (cx - startX) * t;
     const y = startY + (cy - startY) * t;
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId);
-    await new Promise(r => setTimeout(r, 12 + Math.floor(Math.random() * 12)));
+    await new Promise(r => setTimeout(r, 14 + Math.floor(Math.random() * 10)));
   }
+  if (isAborted()) return;
   await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId);
   await new Promise(r => setTimeout(r, 55));
+  if (isAborted()) return;
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId);
 }
 
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
-  const maxWaitSec = Number(options.maxWaitSec || 35);
+  const maxWallMs = Number(options.maxWallMs || 50000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
@@ -127,6 +155,26 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
   });
 
   let cdp = null;
+  let chromeExited = false;
+  let timedOut = false;
+  const startedAt = Date.now();
+  const isAborted = () => chromeExited || timedOut || (Date.now() - startedAt > maxWallMs);
+
+  const watchdog = setTimeout(() => {
+    timedOut = true;
+    console.log(`[CloakBrowser] Hard watchdog timeout (${Math.round(maxWallMs / 1000)}s), Chrome leállítása...`);
+    if (cdp) cdp.close();
+    try { proc.kill('SIGKILL'); } catch {}
+  }, maxWallMs + 3000);
+
+  proc.once('exit', (code) => {
+    chromeExited = true;
+    if (!timedOut && code !== null && code !== 0) {
+      console.log(`[CloakBrowser] Chromium váratlanul kilépett (code=${code}).`);
+    }
+    if (cdp) cdp.close();
+  });
+
   try {
     const wsUrl = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('DevTools WebSocket timeout (15s)')), 15000);
@@ -141,6 +189,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       });
       proc.once('exit', (code) => {
         clearTimeout(timer);
+        rl.close();
         reject(new Error(`Chromium kilépett indításkor (code=${code})`));
       });
     });
@@ -183,6 +232,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
 
       await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }, sessionId);
       cdp.on('Fetch.requestPaused', async (ev) => {
+        if (isAborted()) return;
         const u = ev.request.url || '';
         if (u === targetUrl || u.replace(/\/$/, '') === normalizedTarget) {
           await cdp.send('Fetch.fulfillRequest', {
@@ -206,10 +256,10 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       }, sessionId);
     }
 
-    await cdp.send('Page.navigate', { url: targetUrl }, sessionId);
+    await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 10000);
     await new Promise(r => setTimeout(r, 1500));
 
-    if (!useBlank) {
+    if (!useBlank && !isAborted()) {
       await cdp.send('Runtime.evaluate', {
         expression: `(() => {
           const f = document.querySelector('form.wpforms-form') || document.querySelector('form');
@@ -219,19 +269,22 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
         })()`
       }, sessionId).catch(() => {});
       await new Promise(r => setTimeout(r, 2000));
-      await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          const b = document.getElementById('ivl-ts-box');
-          if (b) b.scrollIntoView({ behavior: 'instant', block: 'center' });
-        })()`
-      }, sessionId).catch(() => {});
+      if (!isAborted()) {
+        await cdp.send('Runtime.evaluate', {
+          expression: `(() => {
+            const b = document.getElementById('ivl-ts-box');
+            if (b) b.scrollIntoView({ behavior: 'instant', block: 'center' });
+          })()`
+        }, sessionId).catch(() => {});
+      }
     }
 
-    let seenAt = null;
-    let lastClick = -99;
+    let seenAtMs = null;
+    let lastClickMs = 0;
 
-    for (let sec = 0; sec < maxWaitSec; sec++) {
+    while (!isAborted()) {
       await new Promise(r => setTimeout(r, 1000));
+      if (isAborted()) break;
 
       const ev = await cdp.send('Runtime.evaluate', {
         expression: `(() => {
@@ -251,29 +304,35 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
       let state;
       try { state = JSON.parse(raw); } catch { continue; }
 
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
       if (state.tok) {
-        console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${sec + 1}s, len=${state.tok.length}).`);
+        console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${elapsedSec}s, len=${state.tok.length}).`);
         return state.tok;
       }
 
+      const now = Date.now();
       if (state.rect && state.rect.w > 20 && state.rect.h > 20) {
-        if (seenAt === null) {
-          seenAt = sec;
-          console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${sec + 1}s`);
+        if (seenAtMs === null) {
+          seenAtMs = now;
+          console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
         }
-        if (sec - seenAt >= 3 && sec - lastClick >= 10) {
+        if (now - seenAtMs >= 3000 && now - lastClickMs >= 10000) {
           const cx = state.rect.x + 28;
           const cy = state.rect.y + state.rect.h / 2;
           console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
-          await moveAndClick(cdp, sessionId, cx, cy);
-          lastClick = sec;
+          await moveAndClick(cdp, sessionId, cx, cy, isAborted);
+          lastClickMs = Date.now();
         }
       }
     }
 
-    console.log(`[CloakBrowser] Nem érkezett Turnstile token ${maxWaitSec}s alatt.`);
+    console.log(`[CloakBrowser] Nem érkezett Turnstile token ${Math.round((Date.now() - startedAt) / 1000)}s alatt.`);
+    return null;
+  } catch (err) {
+    console.log(`[CloakBrowser] Megszakadt: ${err.message}`);
     return null;
   } finally {
+    clearTimeout(watchdog);
     if (cdp) cdp.close();
     try { proc.kill('SIGKILL'); } catch {}
     await new Promise(r => setTimeout(r, 300));

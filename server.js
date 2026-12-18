@@ -1237,7 +1237,7 @@ app.get('/status', (req, res) => {
 });
 
 app.get('/trigger', async (req, res) => {
-  if (isRegistering) {
+  if (isRegistering && (Date.now() - registrationStartedAt < 10 * 60 * 1000)) {
     return res.json({ status: 'already_running', message: 'A regisztrációs folyamat már fut a háttérben. Kövesd a /logs végponton.' });
   }
   res.json({ status: 'started', message: 'Regisztráció manuálisan elindítva. Kövesd a /logs végponton.' });
@@ -1417,14 +1417,22 @@ app.get('/:user/:pass/:stream', (req, res, next) => {
 
 
 let isRegistering = false;
+let registrationStartedAt = 0;
 async function runRegistration() {
-  if (isRegistering) {
+  if (isRegistering && (Date.now() - registrationStartedAt < 10 * 60 * 1000)) {
     console.log(`[*] regisztráció már folyamatban van, párhuzamos hívás kihagyva`);
     return false;
   }
+  if (isRegistering) {
+    console.log(`[!] Előző regisztráció beragadt >10 perce, zárolás feloldása!`);
+  }
   isRegistering = true;
+  registrationStartedAt = Date.now();
   try {
-    return await doRegistration();
+    return await Promise.race([
+      doRegistration(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Registration overall timeout (10m)')), 10 * 60 * 1000))
+    ]);
   } finally {
     isRegistering = false;
   }
