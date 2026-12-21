@@ -211,11 +211,7 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
   // 1. CloakBrowser (~0.6.5, kulcs nélküli alacsony memóriás CDP megoldó)
   try {
     console.log(`[*] Turnstile token lekérése (CloakBrowser 0.6.5, sitekey: ${sitekey.substring(0, 12)}...)...`);
-    let cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true, signal });
-    if (!cbToken && !(signal && signal.aborted) && targetUrl === TARGET_URL) {
-      console.log(`[*] Turnstile újrakezdése teljes oldallal (fallback)...`);
-      cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: false, signal });
-    }
+    const cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true, signal });
     if (cbToken && cbToken.length > 10) {
       console.log(`[+] CloakBrowser sikeres! Token: ${cbToken.substring(0, 25)}...`);
       return cbToken;

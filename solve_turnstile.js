@@ -119,6 +119,8 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
   const action = options.action || null;
   const signal = options.signal || null;
   const maxWallMs = Number(options.maxWallMs || 95000);
+  const initialClickDelayMs = Number(options.initialClickDelayMs || 11000);
+  const clickCooldownMs = Number(options.clickCooldownMs || 16000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
@@ -144,7 +146,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     headless ? '--headless=new' : '',
     `--user-data-dir=${userDataDir}`,
     '--remote-debugging-port=0',
-    '--window-size=1280,800',
+    '--window-size=1024,768',
     '--disable-dev-shm-usage',
     '--disable-extensions',
     '--disable-background-networking',
@@ -356,7 +358,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
           seenAtMs = now;
           console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
         }
-        if (clickCount < maxClicks && now - seenAtMs >= 4500 && now - lastClickMs >= 20000) {
+        if (clickCount < maxClicks && now - seenAtMs >= initialClickDelayMs && now - lastClickMs >= clickCooldownMs) {
           clickCount++;
           const cx = state.rect.x + 25 + Math.random() * 6;
           const cy = state.rect.y + state.rect.h / 2 + (Math.random() - 0.5) * 4;
