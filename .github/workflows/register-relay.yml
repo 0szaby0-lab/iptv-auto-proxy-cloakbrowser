@@ -30,6 +30,7 @@ jobs:
       - name: Run registration through Render WebSocket relay
         env:
           CLOAKBROWSER_SUPPRESS_FONT_WARNING: '1'
+          DISABLE_BROWSER_PROXY: '1'
           RELAY_WS_URL: 'wss://iptv-auto-register.onrender.com/ws-relay'
           LOCAL_PROXY_PORT: '8888'
           PROXY_USER: 'szaby'

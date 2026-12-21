@@ -129,8 +129,8 @@ function sleep(ms, signal = null) {
 }
 
 function httpRequest(url, options = {}) {
-  // Cloudflare TLS ujjlenyomat-hamisítás (curl_cffi Chrome 120) az iptvload.org kérésekhez vagy ha PROXY_URL van beállítva
-  if (url.includes('iptvload.org') || options.useTlsClient || process.env.PROXY_URL) {
+  // Cloudflare TLS ujjlenyomat-hamisítás (curl_cffi Chrome 120) az iptvload.org kérésekhez
+  if (url.includes('iptvload.org') || options.useTlsClient) {
     return new Promise((resolve) => {
       const scriptPath = path.join(__dirname, 'tls_client.py');
       const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
