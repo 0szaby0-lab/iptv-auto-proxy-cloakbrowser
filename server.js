@@ -1318,6 +1318,20 @@ app.get('/trigger', async (req, res) => {
   })();
 });
 
+app.get('/diag-ts', async (req, res) => {
+  const site = req.query.site === 'iptvload' ? 'iptvload' : 'smailpro';
+  const url = site === 'iptvload' ? TARGET_URL : SMAILPRO_URL;
+  const sitekey = site === 'iptvload' ? '0x4AAAAAAGBN3ovuTvtx0lnr' : SMAILPRO_SITEKEY;
+  const action = site === 'iptvload' ? null : 'smailpro_auto';
+  const t0 = Date.now();
+  try {
+    const tok = await solveTurnstileWithCloakBrowser(url, { sitekey, action, useBlank: true });
+    res.json({ site, ok: Boolean(tok), len: tok ? tok.length : 0, ms: Date.now() - t0 });
+  } catch (e) {
+    res.status(500).json({ site, ok: false, error: e.message, ms: Date.now() - t0 });
+  }
+});
+
 app.get('/logs', (req, res) => {
   res.type('text/plain').send(runtimeLogs.join('\n'));
 });
