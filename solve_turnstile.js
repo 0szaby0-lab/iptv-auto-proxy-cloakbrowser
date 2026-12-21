@@ -116,21 +116,21 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 3;
+  const steps = 1;
   try {
     for (let s = 1; s <= steps; s++) {
       if (isAborted()) return;
       const t = s / steps;
       const x = startX + (cx - startX) * t;
       const y = startY + (cy - startY) * t;
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 30000);
-      await new Promise(r => setTimeout(r, 15 + Math.floor(Math.random() * 10)));
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 20000);
+      await new Promise(r => setTimeout(r, 30 + Math.floor(Math.random() * 15)));
     }
     if (isAborted()) return;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
-    await new Promise(r => setTimeout(r, 55));
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
+    await new Promise(r => setTimeout(r, 50));
     if (isAborted()) return;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
   } catch (err) {
     if (!isAborted()) {
       console.log(`[CloakBrowser] Kattintás figyelmeztetés: ${err.message}`);
@@ -144,7 +144,7 @@ function createTurnstileSession(sessionOpts = {}) {
     ? Boolean(sessionOpts.headless)
     : process.env.CB_HEADLESS !== 'false';
   const windowSize = sessionOpts.windowSize || '800,600';
-  const maxOldSpaceMb = Number(sessionOpts.maxOldSpaceMb || 64);
+  const maxOldSpaceMb = Number(sessionOpts.maxOldSpaceMb || 96);
 
   let proc = null;
   let cdp = null;
@@ -283,6 +283,7 @@ function createTurnstileSession(sessionOpts = {}) {
     let consoleListener = null;
     let fetchListener = null;
     let netListener = null;
+    let solved = false;
 
     try {
       await ensureStarted();
@@ -427,6 +428,7 @@ function createTurnstileSession(sessionOpts = {}) {
         }
 
         if (state.tok) {
+          solved = true;
           console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${elapsedSec}s, len=${state.tok.length}).`);
           return state.tok;
         }
@@ -464,7 +466,7 @@ function createTurnstileSession(sessionOpts = {}) {
       return null;
     } finally {
       clearTimeout(watchdog);
-      if (cdp && !cdp.closed) {
+      if (solved && cdp && !cdp.closed) {
         if (consoleListener) cdp.off('Runtime.consoleAPICalled', consoleListener);
         if (fetchListener) cdp.off('Fetch.requestPaused', fetchListener);
         if (netListener) cdp.off('Network.responseReceived', netListener);
@@ -473,6 +475,13 @@ function createTurnstileSession(sessionOpts = {}) {
         }
         if (browserContextId) {
           await cdp.send('Target.disposeBrowserContext', { browserContextId }, undefined, 5000).catch(() => {});
+        }
+      } else if (!solved) {
+        // Sikertelen megoldásnál friss Chrome példányt kényszerítünk a következő próbálkozásra
+        killChrome();
+        if (userDataDir) {
+          try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+          userDataDir = null;
         }
       }
     }
