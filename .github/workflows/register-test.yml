@@ -1,0 +1,91 @@
+name: Test CloakBrowser Registration Speed
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-turnstile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and CloakBrowser
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libx11-xcb1 fonts-liberation || true
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2 || true
+          pip install -q curl_cffi
+          npm install --omit=dev --no-audit --no-fund
+          npx cloakbrowser install
+
+      - name: Test SmailPro + iptvload.org Turnstile from GitHub Actions
+        env:
+          CLOAKBROWSER_SUPPRESS_FONT_WARNING: '1'
+        run: |
+          node - <<'EOF'
+          const { solveTurnstileWithCloakBrowser } = require('./solve_turnstile');
+          const { spawnSync } = require('node:child_process');
+
+          (async () => {
+            const tStart = Date.now();
+
+            console.log('=== 1. SmailPro Turnstile (outlook.com) ===');
+            const t1 = Date.now();
+            const spTok = await solveTurnstileWithCloakBrowser('https://smailpro.com/temporary-email', {
+              sitekey: '0x4AAAAAAABIS_gEec2IwOhI',
+              action: 'smailpro_auto'
+            });
+            console.log('SmailPro Turnstile ms:', Date.now() - t1, 'ok:', Boolean(spTok));
+            if (!spTok) process.exit(1);
+
+            const createRes = await fetch('https://smailpro.com/app/create?username=random&type=alias&domain=outlook.com&server=1', {
+              headers: {
+                'x-captcha': spTok,
+                'Referer': 'https://smailpro.com/temporary-email',
+                'Origin': 'https://smailpro.com',
+                'Accept': 'application/json'
+              }
+            });
+            const createData = await createRes.json().catch(() => ({}));
+            console.log('SmailPro create:', createRes.status, createData.address || JSON.stringify(createData));
+            if (!createData.address) process.exit(1);
+
+            console.log('=== 2. iptvload.org Turnstile ===');
+            const t2 = Date.now();
+            const ivlTok = await solveTurnstileWithCloakBrowser('https://iptvload.org/free-iptv-trial-24-hours/', {
+              sitekey: '0x4AAAAAAGBN3ovuTvtx0lnr'
+            });
+            console.log('iptvload Turnstile ms:', Date.now() - t2, 'ok:', Boolean(ivlTok));
+            if (!ivlTok) process.exit(1);
+
+            const ip = '89.122.' + (10 + Math.floor(Math.random() * 200)) + '.' + (10 + Math.floor(Math.random() * 200));
+            const py = spawnSync('python3', ['tls_client.py'], {
+              input: JSON.stringify({
+                url: 'https://iptvload.org/wp-json/ivl/v1/send',
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Origin': 'https://iptvload.org',
+                  'Referer': 'https://iptvload.org/free-iptv-trial-24-hours/',
+                  'X-IVL-TS': ivlTok,
+                  'X-Forwarded-For': ip,
+                  'X-Real-IP': ip,
+                  'Client-IP': ip
+                },
+                data: JSON.stringify({ email: createData.address })
+              }),
+              encoding: 'utf8'
+            });
+            console.log('iptvload /send:', py.stdout);
+            console.log('TOTAL MS:', Date.now() - tStart);
+          })();
+          EOF
