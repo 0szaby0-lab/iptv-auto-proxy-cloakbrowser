@@ -515,13 +515,13 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
 // ─── SmailPro API (valódi Outlook/Gmail pool, Turnstile x-captcha bypass) ───
 const SMAILPRO_SITEKEY = '0x4AAAAAAABIS_gEec2IwOhI';
 const SMAILPRO_URL = 'https://smailpro.com/temporary-email';
-const SMAILPRO_DOMAINS = ['hotmail.com', 'googlemail.com'];
+const SMAILPRO_DOMAINS = ['outlook.com', 'hotmail.com', 'googlemail.com'];
 
 function getSmailProApiGroup(address) {
   return /@(outlook|hotmail)\./i.test(address || '') ? 'temp_outlook' : 'temp_gmail';
 }
 
-async function generateSmailProAccount(signal = null, domain = 'hotmail.com') {
+async function generateSmailProAccount(signal = null, domain = 'outlook.com') {
   if (signal && signal.aborted) return null;
   console.log(`[*] SmailPro fiók igénylése (${domain})...`);
   const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto', signal);
