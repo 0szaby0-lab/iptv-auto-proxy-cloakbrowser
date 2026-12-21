@@ -1,11 +1,11 @@
 {
-  "username": "iptvload848i",
-  "password": "dce604207e",
+  "username": "iptvloadpv6p",
+  "password": "1d873bf6c3",
   "servers": [
     "http://cf.iptvload.link",
     "http://pro.loadshow.link",
     "http://tv.business-cdn-8k.com"
   ],
-  "portalUrl": "http://cf.iptvload.link/get.php?username=iptvload848i&password=dce604207e&type=m3u_plus&output=ts",
-  "registeredAt": "2026-12-21T07:11:05.863Z"
+  "portalUrl": "http://cf.iptvload.link/get.php?username=iptvloadpv6p&password=1d873bf6c3&type=m3u_plus&output=ts",
+  "registeredAt": "2026-12-21T22:33:05.588Z"
 }

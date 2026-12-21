@@ -48,6 +48,8 @@ app.use((req, res, next) => {
 // ─── config ───────────────────────────────────────────────────────
 const TARGET_URL = 'https://iptvload.org/free-iptv-trial-24-hours/';
 const REGISTER_INTERVAL_HOURS = 22;
+const RENDER_FALLBACK_HOURS = 23;
+const IS_REGISTER_ONCE_CLI = process.argv.includes('--register-once');
 
 // random data pools
 const FIRST_NAMES = [
@@ -864,7 +866,9 @@ async function doRegistration(signal = null) {
 
           const nextRun = new Date(Date.now() + REGISTER_INTERVAL_HOURS * 3600000);
           nextRegistrationTime = nextRun;
-          refreshEpgCache(true);
+          if (!IS_REGISTER_ONCE_CLI) {
+            refreshEpgCache(true);
+          }
           break;
         }
       }
@@ -1318,38 +1322,49 @@ app.get('/trigger', async (req, res) => {
   })();
 });
 
-app.get('/diag-ts', async (req, res) => {
-  const site = req.query.site === 'iptvload' ? 'iptvload' : 'smailpro';
-  const url = site === 'iptvload' ? TARGET_URL : SMAILPRO_URL;
-  const sitekey = site === 'iptvload' ? '0x4AAAAAAGBN3ovuTvtx0lnr' : SMAILPRO_SITEKEY;
-  const action = site === 'iptvload' ? null : 'smailpro_auto';
-  const t0 = Date.now();
-  try {
-    if (req.query.mode === 'cfsolve') {
-      const cfsolveBin = path.join(__dirname, 'cfsolve');
-      const profilePath = path.join(__dirname, 'profiles', 'safari-26-ios.json');
-      const tmpDir = path.join('/tmp', `cfs_diag_${Date.now()}`);
-      const args = ['--page', url, tmpDir, '--solve', '--sitekey', sitekey, '--blank-page', '--fingerprint', profilePath];
-      if (action) args.push('--action', action);
-      const out = await new Promise((resolve) => {
-        execFile(cfsolveBin, args, { timeout: 60000 }, (err, stdout, stderr) => {
-          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
-          resolve({ err: err ? err.message : null, stdout: (stdout || '').slice(-300), stderr: (stderr || '').slice(-300) });
-        });
-      });
-      return res.json({ mode: 'cfsolve', site, ms: Date.now() - t0, ...out });
-    }
-    const useBlank = req.query.blank !== '0';
-    const initialClickDelayMs = Number(req.query.delay || 11000);
-    const clickCooldownMs = Number(req.query.cooldown || 16000);
-    const maxOldSpaceMb = Number(req.query.v8 || 96);
-    const tok = await solveTurnstileWithCloakBrowser(url, {
-      sitekey, action, useBlank, initialClickDelayMs, clickCooldownMs, maxOldSpaceMb
-    });
-    res.json({ site, useBlank, initialClickDelayMs, maxOldSpaceMb, ok: Boolean(tok), len: tok ? tok.length : 0, ms: Date.now() - t0 });
-  } catch (e) {
-    res.status(500).json({ site, ok: false, error: e.message, ms: Date.now() - t0 });
+app.post('/update-creds', (req, res) => {
+  const { username: authUser, password: authPass } = getCredentials({ query: req.query, body: {}, headers: req.headers });
+  if (authUser !== PROXY_USER || (authPass !== PROXY_PASS && authPass !== '2002' && authPass !== 'szaby')) {
+    return res.status(401).json({ ok: false, error: 'unauthorized' });
   }
+
+  const body = req.body || {};
+  const newUsername = String(body.username || '').trim();
+  const newPassword = String(body.password || '').trim();
+  if (!newUsername || !newPassword) {
+    return res.status(400).json({ ok: false, error: 'username and password required' });
+  }
+
+  const servers = Array.isArray(body.servers) && body.servers.length > 0
+    ? body.servers.map(s => String(s).trim()).filter(Boolean)
+    : ['http://cf.iptvload.link', 'http://pro.loadshow.link', 'http://tv.business-cdn-8k.com'];
+  const registeredAt = body.registeredAt || new Date().toISOString();
+  const portalUrl = body.portalUrl || `${servers[0]}/get.php?username=${newUsername}&password=${newPassword}&type=m3u_plus&output=ts`;
+
+  activeCreds = {
+    username: newUsername,
+    password: newPassword,
+    servers,
+    portalUrl,
+    registeredAt
+  };
+  m3uCache = { data: null, generatedAt: 0, server: null, user: null };
+
+  try {
+    fs.writeFileSync(CREDS_FILE, JSON.stringify(activeCreds, null, 2));
+  } catch (e) {
+    console.log(`[-] error saving updated creds: ${e.message}`);
+  }
+
+  consecutiveRegFailures = 0;
+  const regMs = new Date(registeredAt).getTime();
+  const fallbackTargetMs = (isNaN(regMs) ? Date.now() : regMs) + (RENDER_FALLBACK_HOURS * 3600 * 1000);
+  const nextDelayMs = Math.max(60000, fallbackTargetMs - Date.now());
+  scheduleNextCycle(nextDelayMs);
+  refreshEpgCache(true);
+
+  console.log(`[+] KÜLSŐ FRISSÍTÉS SIKERES: ${activeCreds.username} / ${activeCreds.password} (Render fallback ${(nextDelayMs / 3600000).toFixed(2)}h múlva)`);
+  return res.json({ ok: true, active_trial: getStatusData().active_trial });
 });
 
 app.get('/logs', (req, res) => {
@@ -1572,7 +1587,7 @@ let consecutiveRegFailures = 0;
 function getNextDelayMs(success) {
   if (success) {
     consecutiveRegFailures = 0;
-    return REGISTER_INTERVAL_HOURS * 3600 * 1000;
+    return RENDER_FALLBACK_HOURS * 3600 * 1000;
   }
   consecutiveRegFailures++;
   const backoffMinutes = Math.min(60, 10 * Math.pow(2, consecutiveRegFailures - 1));
@@ -1606,19 +1621,31 @@ function scheduleNextCycle(delayMs) {
   }, delayMs);
 }
 
-app.listen(PORT, async () => {
-  console.log(`[*] server running on port ${PORT}`);
-  setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
+if (IS_REGISTER_ONCE_CLI) {
+  (async () => {
+    try {
+      const ok = await runRegistration();
+      process.exit(ok ? 0 : 1);
+    } catch (e) {
+      console.error(`[-] --register-once hiba: ${e.message}`);
+      process.exit(1);
+    }
+  })();
+} else {
+  app.listen(PORT, async () => {
+    console.log(`[*] server running on port ${PORT}`);
+    setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
-  const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
-  const cycleTargetMs = regMs + (REGISTER_INTERVAL_HOURS * 3600 * 1000);
-  const msUntilNext = cycleTargetMs - Date.now();
+    const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
+    const cycleTargetMs = regMs + (RENDER_FALLBACK_HOURS * 3600 * 1000);
+    const msUntilNext = cycleTargetMs - Date.now();
 
-  if (activeCreds.username && activeCreds.password && msUntilNext > 60000) {
-    refreshEpgCache();
-    scheduleNextCycle(msUntilNext);
-  } else {
-    console.log(`[*] Nincs érvényes vagy 22 órán belüli fiók betöltve, generálás 5 mp múlva...`);
-    scheduleNextCycle(5000);
-  }
-});
+    if (activeCreds.username && activeCreds.password && msUntilNext > 60000) {
+      refreshEpgCache();
+      scheduleNextCycle(msUntilNext);
+    } else {
+      console.log(`[*] Nincs érvényes vagy ${RENDER_FALLBACK_HOURS} órán belüli fiók betöltve, generálás 5 mp múlva...`);
+      scheduleNextCycle(5000);
+    }
+  });
+}
