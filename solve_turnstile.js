@@ -1,10 +1,27 @@
-// Keyless CloakBrowser (0.6.5) direct-CDP Turnstile solver (low RAM + hardened timeouts for Render 512MB)
+// Keyless CloakBrowser (0.6.5) direct-CDP Turnstile solver (single-session low CPU/RAM for Render 512MB)
 const fs = require('node:fs');
+const path = require('node:path');
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 
 const DEFAULT_TARGET_URL = 'https://iptvload.org/free-iptv-trial-24-hours/';
 const DEFAULT_SITEKEY = '0x4AAAAAAGBN3ovuTvtx0lnr';
+
+function cleanupStaleChromeProfiles(maxAgeMs = 20 * 60 * 1000) {
+  try {
+    const now = Date.now();
+    for (const name of fs.readdirSync('/tmp')) {
+      if (!name.startsWith('cb_prof_')) continue;
+      const fullPath = path.join('/tmp', name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (now - st.mtimeMs >= maxAgeMs) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
 
 class SimpleCdpClient {
   constructor(wsUrl) {
@@ -57,6 +74,13 @@ class SimpleCdpClient {
   on(method, fn) {
     if (!this.handlers.has(method)) this.handlers.set(method, []);
     this.handlers.get(method).push(fn);
+  }
+
+  off(method, fn) {
+    const list = this.handlers.get(method);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
   }
 
   async send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
@@ -114,94 +138,102 @@ async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   }
 }
 
-async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
-  const sitekey = options.sitekey || DEFAULT_SITEKEY;
-  const action = options.action || null;
-  const signal = options.signal || null;
-  const maxWallMs = Number(options.maxWallMs || 95000);
-  const initialClickDelayMs = Number(options.initialClickDelayMs || 11000);
-  const clickCooldownMs = Number(options.clickCooldownMs || 16000);
-  const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
-  const headless = options.headless !== undefined
-    ? Boolean(options.headless)
+function createTurnstileSession(sessionOpts = {}) {
+  const signal = sessionOpts.signal || null;
+  const headless = sessionOpts.headless !== undefined
+    ? Boolean(sessionOpts.headless)
     : process.env.CB_HEADLESS !== 'false';
+  const windowSize = sessionOpts.windowSize || '800,600';
+  const maxOldSpaceMb = Number(sessionOpts.maxOldSpaceMb || 64);
 
-  if (signal && signal.aborted) {
-    console.log(`[CloakBrowser] Indítás kihagyva: a folyamat megszakítva.`);
-    return null;
-  }
-
-  if (!process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING) {
-    process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING = '1';
-  }
-
-  const { buildLaunchOptions } = await import('cloakbrowser');
-  const opts = await buildLaunchOptions({ headless });
-
-  const userDataDir = `/tmp/cb_prof_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  fs.mkdirSync(userDataDir, { recursive: true });
-
-  const chromeArgs = [
-    ...(opts.args || ['--no-sandbox']),
-    headless ? '--headless=new' : '',
-    `--user-data-dir=${userDataDir}`,
-    '--remote-debugging-port=0',
-    '--window-size=1024,768',
-    '--disable-dev-shm-usage',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--disable-sync',
-    '--disable-translate',
-    '--no-first-run',
-    '--mute-audio',
-    '--renderer-process-limit=1',
-    '--js-flags=--max-old-space-size=96',
-    'about:blank'
-  ].filter(Boolean);
-
-  console.log(`[CloakBrowser] Indítás CDP módban (headless=${headless}, blank=${useBlank}, url=${targetUrl}, sitekey=${sitekey.slice(0, 12)}...)...`);
-
-  const proc = spawn(opts.executablePath, chromeArgs, {
-    stdio: ['ignore', 'ignore', 'pipe'],
-    env: opts.env || process.env
-  });
-
+  let proc = null;
   let cdp = null;
+  let userDataDir = null;
   let chromeExited = false;
-  let timedOut = false;
   let closing = false;
-  const startedAt = Date.now();
-  const isAborted = () => chromeExited || timedOut || closing || Boolean(signal && signal.aborted) || (Date.now() - startedAt > maxWallMs);
 
-  const onExternalAbort = () => {
-    timedOut = true;
+  const killChrome = () => {
+    if (cdp) {
+      cdp.close();
+      cdp = null;
+    }
+    if (proc) {
+      try { proc.kill('SIGKILL'); } catch {}
+      proc = null;
+    }
+    chromeExited = true;
+  };
+
+  const onSessionAbort = () => {
+    closing = true;
     console.log(`[CloakBrowser] Külső megszakítás (timeout/abort), Chrome leállítása...`);
-    if (cdp) cdp.close();
-    try { proc.kill('SIGKILL'); } catch {}
+    killChrome();
   };
   if (signal) {
-    signal.addEventListener('abort', onExternalAbort, { once: true });
+    signal.addEventListener('abort', onSessionAbort, { once: true });
   }
 
-  const watchdog = setTimeout(() => {
-    timedOut = true;
-    console.log(`[CloakBrowser] Hard watchdog timeout (${Math.round(maxWallMs / 1000)}s), Chrome leállítása...`);
-    if (cdp) cdp.close();
-    try { proc.kill('SIGKILL'); } catch {}
-  }, maxWallMs + 3000);
+  async function ensureStarted() {
+    if (proc && cdp && !cdp.closed && !chromeExited) return;
 
-  proc.once('exit', (code, sig) => {
-    chromeExited = true;
-    if (!timedOut && !closing && ((code !== null && code !== 0) || sig)) {
-      console.log(`[CloakBrowser] Chromium váratlanul kilépett (code=${code}, sig=${sig}).`);
+    cleanupStaleChromeProfiles();
+
+    if (!process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING) {
+      process.env.CLOAKBROWSER_SUPPRESS_FONT_WARNING = '1';
     }
-    if (cdp) cdp.close();
-  });
 
-  try {
+    const { buildLaunchOptions } = await import('cloakbrowser');
+    const opts = await buildLaunchOptions({ headless });
+
+    if (userDataDir) {
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    }
+    userDataDir = `/tmp/cb_prof_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    fs.mkdirSync(userDataDir, { recursive: true });
+    chromeExited = false;
+
+    const chromeArgs = [
+      ...(opts.args || ['--no-sandbox']),
+      headless ? '--headless=new' : '',
+      `--user-data-dir=${userDataDir}`,
+      '--remote-debugging-port=0',
+      `--window-size=${windowSize}`,
+      '--disk-cache-size=1',
+      '--media-cache-size=1',
+      '--disable-dev-shm-usage',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-sync',
+      '--disable-translate',
+      '--disable-breakpad',
+      '--no-pings',
+      '--disable-component-update',
+      '--disable-default-apps',
+      '--no-first-run',
+      '--mute-audio',
+      '--renderer-process-limit=1',
+      `--js-flags=--max-old-space-size=${maxOldSpaceMb}`,
+      'about:blank'
+    ].filter(Boolean);
+
+    console.log(`[CloakBrowser] Közös Chrome indítás (${windowSize}, V8=${maxOldSpaceMb}MB, headless=${headless})...`);
+    const currentProc = spawn(opts.executablePath, chromeArgs, {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: opts.env || process.env
+    });
+    proc = currentProc;
+
+    currentProc.once('exit', (code, sig) => {
+      if (proc === currentProc) chromeExited = true;
+      if (!closing && ((code !== null && code !== 0) || sig)) {
+        console.log(`[CloakBrowser] Chromium kilépett (code=${code}, sig=${sig}).`);
+      }
+      if (cdp && proc === currentProc) cdp.close();
+    });
+
     const wsUrl = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('DevTools WebSocket timeout (15s)')), 15000);
-      const rl = readline.createInterface({ input: proc.stderr });
+      const rl = readline.createInterface({ input: currentProc.stderr });
       rl.on('line', (line) => {
         const m = line.match(/DevTools listening on (ws:\/\/\S+)/);
         if (m) {
@@ -210,7 +242,7 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
           resolve(m[1]);
         }
       });
-      proc.once('exit', (code) => {
+      currentProc.once('exit', (code) => {
         clearTimeout(timer);
         rl.close();
         reject(new Error(`Chromium kilépett indításkor (code=${code})`));
@@ -218,174 +250,265 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
     });
 
     cdp = new SimpleCdpClient(wsUrl);
-    const { targetInfos } = await cdp.send('Target.getTargets');
-    let pageTarget = targetInfos.find(t => t.type === 'page');
-    if (!pageTarget) {
-      const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
-      pageTarget = { targetId: created.targetId };
+  }
+
+  async function solve(targetUrl = DEFAULT_TARGET_URL, options = {}) {
+    const sitekey = options.sitekey || DEFAULT_SITEKEY;
+    const action = options.action || null;
+    const callSignal = options.signal || signal;
+    const maxWallMs = Number(options.maxWallMs || 95000);
+    const initialClickDelayMs = Number(options.initialClickDelayMs || 11000);
+    const clickCooldownMs = Number(options.clickCooldownMs || 16000);
+    const pollIntervalMs = Number(options.pollIntervalMs || 1000);
+    const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
+
+    if (closing || (callSignal && callSignal.aborted)) {
+      console.log(`[CloakBrowser] Indítás kihagyva: a folyamat megszakítva.`);
+      return null;
     }
-    const { sessionId } = await cdp.send('Target.attachToTarget', {
-      targetId: pageTarget.targetId,
-      flatten: true
-    });
 
-    await cdp.send('Page.enable', {}, sessionId);
-    await cdp.send('Runtime.enable', {}, sessionId);
-    await cdp.send('Network.enable', {}, sessionId);
+    let solveTimedOut = false;
+    const startedAt = Date.now();
+    const isAborted = () => closing || chromeExited || solveTimedOut || Boolean(callSignal && callSignal.aborted) || (Date.now() - startedAt > maxWallMs);
 
-    cdp.on('Runtime.consoleAPICalled', (ev) => {
-      const txt = (ev.args || []).map(a => a.value ?? a.description ?? '').join(' ');
-      if (txt.includes('[TS]') || ev.type === 'error') {
-        console.log(`[CloakBrowser Console:${ev.type}] ${txt}`);
+    const watchdog = setTimeout(() => {
+      solveTimedOut = true;
+      console.log(`[CloakBrowser] Solve timeout (${Math.round(maxWallMs / 1000)}s), Chrome újraindításra jelölve...`);
+      killChrome();
+    }, maxWallMs + 3000);
+
+    let browserContextId = null;
+    let targetId = null;
+    let sessionId = null;
+    let consoleListener = null;
+    let fetchListener = null;
+    let netListener = null;
+
+    try {
+      await ensureStarted();
+      if (isAborted()) return null;
+
+      console.log(`[CloakBrowser] Turnstile megoldás (blank=${useBlank}, url=${targetUrl}, sitekey=${sitekey.slice(0, 12)}...)...`);
+
+      // Elszigetelt inkognito kontextus minden oldalon, így 1 Chrome nem szivárogtat sütit/állapotot
+      try {
+        const ctxRes = await cdp.send('Target.createBrowserContext', { disposeOnDetach: false });
+        browserContextId = ctxRes.browserContextId;
+      } catch {
+        browserContextId = null;
       }
-    });
-    cdp.on('Network.responseReceived', (ev) => {
-      const st = ev.response && ev.response.status;
-      const u = ev.response && ev.response.url;
-      if (st >= 400 && u && u.includes('cloudflare')) {
-        console.log(`[CloakBrowser HTTP ${st}] ${u.slice(0, 120)}`);
-      }
-    });
 
-    const normalizedTarget = targetUrl.replace(/\/$/, '');
+      const created = await cdp.send('Target.createTarget', browserContextId
+        ? { url: 'about:blank', browserContextId }
+        : { url: 'about:blank' });
+      targetId = created.targetId;
 
-    if (useBlank && sitekey) {
-      const harnessHtml = `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.__tsStatus="init";window.onTs=function(){window.__tsStatus="api_loaded";var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){window.__tsStatus="solved";document.getElementById("tok").value=t;},"error-callback":function(e){window.__tsStatus="err:"+e;},"expired-callback":function(){window.__tsStatus="expired";},"timeout-callback":function(){window.__tsStatus="timeout";},"unsupported-callback":function(){window.__tsStatus="unsupported";}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
-      const harnessB64 = Buffer.from(harnessHtml, 'utf8').toString('base64');
-
-      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: `${normalizedTarget}*` }] }, sessionId);
-      cdp.on('Fetch.requestPaused', async (ev) => {
-        if (isAborted()) return;
-        const u = ev.request.url || '';
-        if (u === targetUrl || u.replace(/\/$/, '') === normalizedTarget) {
-          await cdp.send('Fetch.fulfillRequest', {
-            requestId: ev.requestId,
-            responseCode: 200,
-            responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
-            body: harnessB64
-          }, sessionId).catch(() => {});
-        } else {
-          await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId).catch(() => {});
-        }
+      const attached = await cdp.send('Target.attachToTarget', {
+        targetId,
+        flatten: true
       });
-    } else {
-      await cdp.send('Network.setBlockedURLs', {
-        urls: [
-          '*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.svg', '*.woff', '*.woff2', '*.ttf', '*.mp4', '*.webm',
-          '*googlesyndication*', '*doubleclick*', '*google-analytics*', '*googletagmanager*', '*facebook*', '*yandex*', '*hotjar*'
-        ]
-      }, sessionId);
-    }
+      sessionId = attached.sessionId;
 
-    await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 15000);
-    await new Promise(r => setTimeout(r, 1500));
+      await cdp.send('Page.enable', {}, sessionId);
+      await cdp.send('Runtime.enable', {}, sessionId);
+      if (process.env.CB_DEBUG_NET === '1') {
+        await cdp.send('Network.enable', {}, sessionId);
+        netListener = (ev, evSess) => {
+          if (evSess !== sessionId) return;
+          const st = ev.response && ev.response.status;
+          const u = ev.response && ev.response.url;
+          if (st >= 400 && u && u.includes('cloudflare')) {
+            console.log(`[CloakBrowser HTTP ${st}] ${u.slice(0, 120)}`);
+          }
+        };
+        cdp.on('Network.responseReceived', netListener);
+      }
 
-    if (!useBlank && !isAborted()) {
-      await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          const f = document.querySelector('form.wpforms-form') || document.querySelector('form');
-          if (f) f.scrollIntoView({ behavior: 'instant', block: 'center' });
-          window.dispatchEvent(new Event('scroll'));
-          window.dispatchEvent(new Event('mousemove'));
-        })()`
-      }, sessionId).catch(() => {});
-      await new Promise(r => setTimeout(r, 2000));
-      if (!isAborted()) {
+      consoleListener = (ev, evSess) => {
+        if (evSess !== sessionId) return;
+        const txt = (ev.args || []).map(a => a.value ?? a.description ?? '').join(' ');
+        if (txt.includes('[TS]') || ev.type === 'error') {
+          console.log(`[CloakBrowser Console:${ev.type}] ${txt}`);
+        }
+      };
+      cdp.on('Runtime.consoleAPICalled', consoleListener);
+
+      const normalizedTarget = targetUrl.replace(/\/$/, '');
+
+      if (useBlank && sitekey) {
+        const harnessHtml = `<!doctype html><html><head><link rel="icon" href="data:,"></head><body style="margin:40px"><div id="ivl-ts-box"></div><input type="hidden" id="tok"><script>window.__tsStatus="init";window.onTs=function(){window.__tsStatus="api_loaded";var cfg={sitekey:${JSON.stringify(sitekey)},callback:function(t){window.__tsStatus="solved";document.getElementById("tok").value=t;},"error-callback":function(e){window.__tsStatus="err:"+e;},"expired-callback":function(){window.__tsStatus="expired";},"timeout-callback":function(){window.__tsStatus="timeout";},"unsupported-callback":function(){window.__tsStatus="unsupported";}};if(${JSON.stringify(action || '')}){cfg.action=${JSON.stringify(action)};}turnstile.render("#ivl-ts-box",cfg);};</script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTs" async></script></body></html>`;
+        const harnessB64 = Buffer.from(harnessHtml, 'utf8').toString('base64');
+
+        await cdp.send('Fetch.enable', { patterns: [{ urlPattern: `${normalizedTarget}*` }] }, sessionId);
+        fetchListener = async (ev, evSess) => {
+          if (evSess !== sessionId || isAborted()) return;
+          const u = ev.request.url || '';
+          if (u === targetUrl || u.replace(/\/$/, '') === normalizedTarget) {
+            await cdp.send('Fetch.fulfillRequest', {
+              requestId: ev.requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+              body: harnessB64
+            }, sessionId).catch(() => {});
+          } else {
+            await cdp.send('Fetch.continueRequest', { requestId: ev.requestId }, sessionId).catch(() => {});
+          }
+        };
+        cdp.on('Fetch.requestPaused', fetchListener);
+      } else {
+        await cdp.send('Network.enable', {}, sessionId);
+        await cdp.send('Network.setBlockedURLs', {
+          urls: [
+            '*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.svg', '*.woff', '*.woff2', '*.ttf', '*.mp4', '*.webm',
+            '*googlesyndication*', '*doubleclick*', '*google-analytics*', '*googletagmanager*', '*facebook*', '*yandex*', '*hotjar*'
+          ]
+        }, sessionId);
+      }
+
+      await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 15000);
+      await new Promise(r => setTimeout(r, 1200));
+
+      if (!useBlank && !isAborted()) {
         await cdp.send('Runtime.evaluate', {
           expression: `(() => {
-            const b = document.getElementById('ivl-ts-box');
-            if (b) b.scrollIntoView({ behavior: 'instant', block: 'center' });
+            const f = document.querySelector('form.wpforms-form') || document.querySelector('form');
+            if (f) f.scrollIntoView({ behavior: 'instant', block: 'center' });
+            window.dispatchEvent(new Event('scroll'));
+            window.dispatchEvent(new Event('mousemove'));
           })()`
         }, sessionId).catch(() => {});
+        await new Promise(r => setTimeout(r, 1500));
+        if (!isAborted()) {
+          await cdp.send('Runtime.evaluate', {
+            expression: `(() => {
+              const b = document.getElementById('ivl-ts-box');
+              if (b) b.scrollIntoView({ behavior: 'instant', block: 'center' });
+            })()`
+          }, sessionId).catch(() => {});
+        }
+      }
+
+      let seenAtMs = null;
+      let lastClickMs = 0;
+      let clickCount = 0;
+      const maxClicks = 3;
+      let lastTsStatus = '';
+      let errSinceMs = null;
+
+      while (!isAborted()) {
+        await new Promise(r => setTimeout(r, pollIntervalMs));
+        if (isAborted()) break;
+
+        const ev = await cdp.send('Runtime.evaluate', {
+          expression: `(() => {
+            const a = document.getElementById('tok')?.value || '';
+            const b = document.querySelector('input[name="cf-turnstile-response"], input[name="cf_challenge_response"], #ivl-ts-box input')?.value || '';
+            const w = (window.tok && typeof window.tok === 'string') ? window.tok : '';
+            const tok = a.length > 10 ? a : (b.length > 10 ? b : (w.length > 10 ? w : ''));
+            const box = document.querySelector('#ivl-ts-box, .cf-turnstile, [data-sitekey]');
+            const r = box ? box.getBoundingClientRect() : null;
+            return JSON.stringify({ tok, st: window.__tsStatus || '', rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null });
+          })()`
+        }, sessionId).catch(() => null);
+
+        const raw = ev && ev.result && ev.result.value;
+        if (!raw) continue;
+
+        let state;
+        try { state = JSON.parse(raw); } catch { continue; }
+
+        const now = Date.now();
+        const elapsedSec = Math.round((now - startedAt) / 1000);
+        if (state.st && state.st !== lastTsStatus) {
+          lastTsStatus = state.st;
+          if (state.st !== 'init' && state.st !== 'api_loaded') {
+            console.log(`[CloakBrowser] Turnstile állapot: ${state.st} @ ${elapsedSec}s`);
+          }
+        }
+
+        if (state.tok) {
+          console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${elapsedSec}s, len=${state.tok.length}).`);
+          return state.tok;
+        }
+
+        if (state.st && (state.st.startsWith('err:') || state.st === 'unsupported')) {
+          if (errSinceMs === null) errSinceMs = now;
+          else if (now - errSinceMs >= 7000) {
+            console.log(`[CloakBrowser] Turnstile tartós hiba (${state.st} @ ${elapsedSec}s), korai kilépés...`);
+            return null;
+          }
+        } else {
+          errSinceMs = null;
+        }
+
+        if (state.rect && state.rect.w > 20 && state.rect.h > 20) {
+          if (seenAtMs === null) {
+            seenAtMs = now;
+            console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
+          }
+          if (clickCount < maxClicks && now - seenAtMs >= initialClickDelayMs && now - lastClickMs >= clickCooldownMs) {
+            clickCount++;
+            const cx = state.rect.x + 25 + Math.random() * 6;
+            const cy = state.rect.y + state.rect.h / 2 + (Math.random() - 0.5) * 4;
+            console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
+            await moveAndClick(cdp, sessionId, cx, cy, isAborted);
+            lastClickMs = Date.now();
+          }
+        }
+      }
+
+      console.log(`[CloakBrowser] Nem érkezett Turnstile token ${Math.round((Date.now() - startedAt) / 1000)}s alatt.`);
+      return null;
+    } catch (err) {
+      console.log(`[CloakBrowser] Megszakadt: ${err.message}`);
+      return null;
+    } finally {
+      clearTimeout(watchdog);
+      if (cdp && !cdp.closed) {
+        if (consoleListener) cdp.off('Runtime.consoleAPICalled', consoleListener);
+        if (fetchListener) cdp.off('Fetch.requestPaused', fetchListener);
+        if (netListener) cdp.off('Network.responseReceived', netListener);
+        if (targetId) {
+          await cdp.send('Target.closeTarget', { targetId }, undefined, 5000).catch(() => {});
+        }
+        if (browserContextId) {
+          await cdp.send('Target.disposeBrowserContext', { browserContextId }, undefined, 5000).catch(() => {});
+        }
       }
     }
+  }
 
-    let seenAtMs = null;
-    let lastClickMs = 0;
-    let clickCount = 0;
-    const maxClicks = 3;
-    let lastTsStatus = '';
-    let errSinceMs = null;
-
-    while (!isAborted()) {
-      await new Promise(r => setTimeout(r, 1000));
-      if (isAborted()) break;
-
-      const ev = await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          const a = document.getElementById('tok')?.value || '';
-          const b = document.querySelector('input[name="cf-turnstile-response"], input[name="cf_challenge_response"], #ivl-ts-box input')?.value || '';
-          const w = (window.tok && typeof window.tok === 'string') ? window.tok : '';
-          const tok = a.length > 10 ? a : (b.length > 10 ? b : (w.length > 10 ? w : ''));
-          const box = document.querySelector('#ivl-ts-box, .cf-turnstile, [data-sitekey]');
-          const r = box ? box.getBoundingClientRect() : null;
-          return JSON.stringify({ tok, st: window.__tsStatus || '', rect: r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null });
-        })()`
-      }, sessionId).catch(() => null);
-
-      const raw = ev && ev.result && ev.result.value;
-      if (!raw) continue;
-
-      let state;
-      try { state = JSON.parse(raw); } catch { continue; }
-
-      const now = Date.now();
-      const elapsedSec = Math.round((now - startedAt) / 1000);
-      if (state.st && state.st !== lastTsStatus) {
-        lastTsStatus = state.st;
-        if (state.st !== 'init' && state.st !== 'api_loaded') {
-          console.log(`[CloakBrowser] Turnstile állapot: ${state.st} @ ${elapsedSec}s`);
-        }
-      }
-
-      if (state.tok) {
-        console.log(`[CloakBrowser] Turnstile token sikeresen lekérve (${elapsedSec}s, len=${state.tok.length}).`);
-        return state.tok;
-      }
-
-      if (state.st && (state.st.startsWith('err:') || state.st === 'unsupported')) {
-        if (errSinceMs === null) errSinceMs = now;
-        else if (now - errSinceMs >= 7000) {
-          console.log(`[CloakBrowser] Turnstile tartós hiba (${state.st} @ ${elapsedSec}s), korai kilépés...`);
-          return null;
-        }
-      } else {
-        errSinceMs = null;
-      }
-
-      if (state.rect && state.rect.w > 20 && state.rect.h > 20) {
-        if (seenAtMs === null) {
-          seenAtMs = now;
-          console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
-        }
-        if (clickCount < maxClicks && now - seenAtMs >= initialClickDelayMs && now - lastClickMs >= clickCooldownMs) {
-          clickCount++;
-          const cx = state.rect.x + 25 + Math.random() * 6;
-          const cy = state.rect.y + state.rect.h / 2 + (Math.random() - 0.5) * 4;
-          console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);
-          await moveAndClick(cdp, sessionId, cx, cy, isAborted);
-          lastClickMs = Date.now();
-        }
-      }
-    }
-
-    console.log(`[CloakBrowser] Nem érkezett Turnstile token ${Math.round((Date.now() - startedAt) / 1000)}s alatt.`);
-    return null;
-  } catch (err) {
-    console.log(`[CloakBrowser] Megszakadt: ${err.message}`);
-    return null;
-  } finally {
+  async function close() {
     closing = true;
-    clearTimeout(watchdog);
-    if (signal) signal.removeEventListener('abort', onExternalAbort);
-    if (cdp) cdp.close();
-    try { proc.kill('SIGKILL'); } catch {}
-    await new Promise(r => setTimeout(r, 300));
-    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+    if (signal) signal.removeEventListener('abort', onSessionAbort);
+    killChrome();
+    await new Promise(r => setTimeout(r, 250));
+    if (userDataDir) {
+      try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+      userDataDir = null;
+    }
+  }
+
+  return {
+    solve,
+    close,
+    getPid: () => (proc ? proc.pid : null)
+  };
+}
+
+async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
+  if (options.session) {
+    return await options.session.solve(targetUrl, options);
+  }
+  const session = createTurnstileSession(options);
+  try {
+    return await session.solve(targetUrl, options);
+  } finally {
+    await session.close();
   }
 }
 
-module.exports = { solveTurnstileWithCloakBrowser };
+module.exports = { solveTurnstileWithCloakBrowser, createTurnstileSession };
 
 if (require.main === module) {
   const urlArg = process.argv[2] || DEFAULT_TARGET_URL;

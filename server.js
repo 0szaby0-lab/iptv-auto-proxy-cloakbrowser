@@ -5,11 +5,13 @@ const express = require('express');
 const https = require('https');
 const http = require('http');
 const zlib = require('zlib');
+const { promisify } = require('util');
+const gzipAsync = promisify(zlib.gzip);
 const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
-const { solveTurnstileWithCloakBrowser } = require('./solve_turnstile');
+const { solveTurnstileWithCloakBrowser, createTurnstileSession } = require('./solve_turnstile');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -200,7 +202,7 @@ function httpRequest(url, options = {}) {
 }
 
 // ─── Cloudflare Turnstile Token Lekérés (CloakBrowser / Env / opcionális tartalék) ───
-async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN3ovuTvtx0lnr', action = null, signal = null) {
+async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN3ovuTvtx0lnr', action = null, signal = null, tsSession = null) {
   if (signal && signal.aborted) return null;
 
   if (process.env.TURNSTILE_TOKEN && sitekey === '0x4AAAAAAGBN3ovuTvtx0lnr') {
@@ -211,7 +213,7 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
   // 1. CloakBrowser (~0.6.5, kulcs nélküli alacsony memóriás CDP megoldó)
   try {
     console.log(`[*] Turnstile token lekérése (CloakBrowser 0.6.5, sitekey: ${sitekey.substring(0, 12)}...)...`);
-    const cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true, signal });
+    const cbToken = await solveTurnstileWithCloakBrowser(targetUrl, { sitekey, action, useBlank: true, signal, session: tsSession });
     if (cbToken && cbToken.length > 10) {
       console.log(`[+] CloakBrowser sikeres! Token: ${cbToken.substring(0, 25)}...`);
       return cbToken;
@@ -302,7 +304,7 @@ async function getTurnstileToken(targetUrl = TARGET_URL, sitekey = '0x4AAAAAAGBN
 }
 
 // ─── Gyors HTTP + TLS Ujjlenyomat Regisztráció (Böngészőmentes) ───
-async function doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal = null) {
+async function doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal = null, tsSession = null) {
   if (signal && signal.aborted) return { success: false, code: 'aborted' };
 
   const email = mailAccount.address;
@@ -323,7 +325,7 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
   const getCookieHeader = () => Object.entries(cookieJar).map(([k, v]) => `${k}=${v}`).join('; ');
 
   console.log(`[*] Cloudflare Turnstile token keresése...`);
-  const turnstileToken = await getTurnstileToken(TARGET_URL, '0x4AAAAAAGBN3ovuTvtx0lnr', null, signal);
+  const turnstileToken = await getTurnstileToken(TARGET_URL, '0x4AAAAAAGBN3ovuTvtx0lnr', null, signal, tsSession);
   if (signal && signal.aborted) return { success: false, code: 'aborted' };
 
   const randomClientIp = `${Math.floor(Math.random() * 150 + 50)}.${Math.floor(Math.random() * 250 + 2)}.${Math.floor(Math.random() * 250 + 2)}.${Math.floor(Math.random() * 250 + 2)}`;
@@ -517,10 +519,10 @@ function getSmailProApiGroup(address) {
   return /@(outlook|hotmail)\./i.test(address || '') ? 'temp_outlook' : 'temp_gmail';
 }
 
-async function generateSmailProAccount(signal = null, domain = 'outlook.com') {
+async function generateSmailProAccount(signal = null, domain = 'outlook.com', tsSession = null) {
   if (signal && signal.aborted) return null;
   console.log(`[*] SmailPro fiók igénylése (${domain})...`);
-  const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto', signal);
+  const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto', signal, tsSession);
   if (signal && signal.aborted) return null;
   if (!tsToken) {
     console.log(`[-] Nem sikerült Turnstile tokent szerezni a SmailPro-hoz`);
@@ -670,10 +672,10 @@ async function deleteSmailProAccount(account) {
 
 // ─── temp email (SmailPro Outlook/Gmail pool) ──────────────────────
 
-async function createTempMailAccount(signal = null, domain = 'hotmail.com') {
+async function createTempMailAccount(signal = null, domain = 'hotmail.com', tsSession = null) {
   for (let retry = 1; retry <= 3; retry++) {
     if (signal && signal.aborted) return null;
-    const smailAcc = await generateSmailProAccount(signal, domain);
+    const smailAcc = await generateSmailProAccount(signal, domain, tsSession);
     if (smailAcc) return smailAcc;
     if (signal && signal.aborted) return null;
     console.log(`[-] SmailPro próbálkozás (${domain}) retry ${retry}/3...`);
@@ -710,53 +712,64 @@ async function doRegistration(signal = null) {
   console.log(`[${timestamp}] starting registration...`);
 
   let mailAccount = null;
+  let tsSession = null;
 
-  for (let regAttempt = 1; regAttempt <= 6; regAttempt++) {
-    if (signal && signal.aborted) {
-      throw new Error('Registration aborted (timeout)');
-    }
-    try {
-      const targetDomain = SMAILPRO_DOMAINS[(regAttempt - 1) % SMAILPRO_DOMAINS.length];
-      console.log(`\n[*] Registration cycle attempt ${regAttempt}/6 (domain: ${targetDomain})...`);
-      mailAccount = await createTempMailAccount(signal, targetDomain);
+  try {
+    for (let regAttempt = 1; regAttempt <= 6; regAttempt++) {
       if (signal && signal.aborted) {
         throw new Error('Registration aborted (timeout)');
       }
-      if (!mailAccount) {
-        console.log(`[-] Nem sikerült SmailPro fiókot generálni (${targetDomain}), újrapróbálás...`);
-        await sleep(3000, signal);
-        continue;
+      if (!tsSession) {
+        tsSession = createTurnstileSession({ signal });
       }
-      let email = mailAccount.address;
-      const firstName = pick(FIRST_NAMES);
-      const lastName = pick(LAST_NAMES);
-      const fullName = `${firstName} ${lastName}`;
-      const country = pick(COUNTRIES);
-      const device = pick(DEVICES);
-      const iptv_app = pick(APPS);
+      try {
+        const targetDomain = SMAILPRO_DOMAINS[(regAttempt - 1) % SMAILPRO_DOMAINS.length];
+        console.log(`\n[*] Registration cycle attempt ${regAttempt}/6 (domain: ${targetDomain})...`);
+        mailAccount = await createTempMailAccount(signal, targetDomain, tsSession);
+        if (signal && signal.aborted) {
+          throw new Error('Registration aborted (timeout)');
+        }
+        if (!mailAccount) {
+          console.log(`[-] Nem sikerült SmailPro fiókot generálni (${targetDomain}), újrapróbálás...`);
+          await sleep(3000, signal);
+          continue;
+        }
+        let email = mailAccount.address;
+        const firstName = pick(FIRST_NAMES);
+        const lastName = pick(LAST_NAMES);
+        const fullName = `${firstName} ${lastName}`;
+        const country = pick(COUNTRIES);
+        const device = pick(DEVICES);
+        const iptv_app = pick(APPS);
 
-      console.log(`[+] email: ${email}`);
-      console.log(`[+] name: ${fullName}`);
-      console.log(`[+] country: ${country}`);
-      console.log(`[+] device: ${device}`);
-      console.log(`[+] app: ${iptv_app}`);
+        console.log(`[+] email: ${email}`);
+        console.log(`[+] name: ${fullName}`);
+        console.log(`[+] country: ${country}`);
+        console.log(`[+] device: ${device}`);
+        console.log(`[+] app: ${iptv_app}`);
 
-      let regRes = null;
-      console.log(`[*] Gyors HTTP + TLS ujjlenyomat (curl_cffi + CloakBrowser 0.6.5) regisztráció indítása...`);
-      regRes = await doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal);
-      if (signal && signal.aborted) {
-        await deleteTempMailAccount(mailAccount);
-        throw new Error('Registration aborted (timeout)');
-      }
+        let regRes = null;
+        console.log(`[*] Gyors HTTP + TLS ujjlenyomat (curl_cffi + CloakBrowser 0.6.5) regisztráció indítása...`);
+        regRes = await doHttpRegistration(mailAccount, firstName, lastName, country, device, iptv_app, signal, tsSession);
+        if (signal && signal.aborted) {
+          await deleteTempMailAccount(mailAccount);
+          throw new Error('Registration aborted (timeout)');
+        }
 
-      if (!regRes || !regRes.success) {
-        console.log(`[-] Regisztráció nem sikerült ennél a próbálkozásnál (${regRes ? regRes.code : 'unknown'}), új ciklus...`);
-        await deleteTempMailAccount(mailAccount);
-        await sleep(3000, signal);
-        continue;
-      }
+        if (!regRes || !regRes.success) {
+          console.log(`[-] Regisztráció nem sikerült ennél a próbálkozásnál (${regRes ? regRes.code : 'unknown'}), új ciklus...`);
+          await deleteTempMailAccount(mailAccount);
+          await sleep(3000, signal);
+          continue;
+        }
 
-      console.log(`[+] ŰRLAP SIKERESEN BEKÜLDVE!`);
+        // Űrlap beküldve — a böngészőre már nincs szükség a várakozás alatt (RAM felszabadítás)
+        if (tsSession) {
+          await tsSession.close();
+          tsSession = null;
+        }
+
+        console.log(`[+] ŰRLAP SIKERESEN BEKÜLDVE!`);
       const submitCookies = regRes.cookieHeader || '';
 
       console.log(`[*] waiting for IPTV credentials (checking trial-status API & inbox, up to 2.5 minutes)...`);
@@ -901,20 +914,21 @@ async function doRegistration(signal = null) {
       }
       await sleep(4000, signal);
     }
+    }
+  } finally {
+    if (tsSession) {
+      await tsSession.close().catch(() => {});
+      tsSession = null;
+    }
   }
 
   console.error(`[-] all 6 registration attempts exhausted, keeping active trial`);
-  const retryMinutes = 10;
-  const retryTime = new Date(Date.now() + retryMinutes * 60000);
-  nextRegistrationTime = retryTime;
   console.log(`[*] TOVÁBBRA IS A JELENLEGI AKTÍV FIÓK MARAD ÉRVÉNYBEN:`);
   console.log(`[*]   username:            ${activeCreds.username}`);
   console.log(`[*]   password:            ${activeCreds.password}`);
   console.log(`[*]   servers:             ${(activeCreds.servers || []).join(', ')}`);
   console.log(`[*]   regisztrálva:        ${formatBucharestTime(new Date(activeCreds.registeredAt))} (romániai idő)`);
-  console.log(`[*]   újrapróbálás (retry): ${formatBucharestTime(retryTime)} (romániai idő, ${retryMinutes} perc múlva)`);
   console.log(`[${new Date().toISOString()}] registration cycle complete (KEPT CURRENT TRIAL)`);
-  setTimeout(() => { runRegistration(); }, retryMinutes * 60000);
   return false;
 }
 
@@ -1131,7 +1145,7 @@ async function refreshEpgCache(force = false) {
 
       const meta = loadEpgMeta();
       const now = Date.now();
-      const CACHE_MAX_AGE_MS = 3 * 3600 * 1000;
+      const CACHE_MAX_AGE_MS = 6 * 3600 * 1000;
 
       if (!force && meta && (now - meta.fetchedAt < CACHE_MAX_AGE_MS) && fs.existsSync(EPG_CACHE_FILE) && fs.existsSync(EPG_CACHE_GZ_FILE)) {
         return meta;
@@ -1163,7 +1177,7 @@ async function refreshEpgCache(force = false) {
         return meta;
       }
 
-      const gzBuf = zlib.gzipSync(rawBuf, { level: 6 });
+      const gzBuf = await gzipAsync(rawBuf, { level: 6 });
 
       fs.writeFileSync(EPG_CACHE_FILE, rawBuf);
       fs.writeFileSync(EPG_CACHE_GZ_FILE, gzBuf);
@@ -1204,7 +1218,7 @@ async function handleEpgRequest(req, res) {
 
   if (!meta || !fs.existsSync(EPG_CACHE_FILE)) {
     meta = await refreshEpgCache(true);
-  } else if (cacheAge > 3 * 3600 * 1000) {
+  } else if (cacheAge > 6 * 3600 * 1000) {
     refreshEpgCache(true);
   }
 
@@ -1296,11 +1310,10 @@ app.get('/trigger', async (req, res) => {
   (async () => {
     try {
       const success = await runRegistration();
-      const nextDelay = success ? (REGISTER_INTERVAL_HOURS * 3600 * 1000) : (10 * 60 * 1000);
-      scheduleNextCycle(nextDelay);
+      scheduleNextCycle(getNextDelayMs(success));
     } catch (e) {
       console.error(`[-] hiba a manuális trigger lefutásában: ${e.message}`);
-      scheduleNextCycle(10 * 60 * 1000);
+      scheduleNextCycle(getNextDelayMs(false));
     }
   })();
 });
@@ -1520,6 +1533,17 @@ function getRemainingTrialHours() {
 }
 
 let registrationTimer = null;
+let consecutiveRegFailures = 0;
+
+function getNextDelayMs(success) {
+  if (success) {
+    consecutiveRegFailures = 0;
+    return REGISTER_INTERVAL_HOURS * 3600 * 1000;
+  }
+  consecutiveRegFailures++;
+  const backoffMinutes = Math.min(60, 10 * Math.pow(2, consecutiveRegFailures - 1));
+  return backoffMinutes * 60 * 1000;
+}
 
 function scheduleNextCycle(delayMs) {
   if (registrationTimer) clearTimeout(registrationTimer);
@@ -1544,14 +1568,13 @@ function scheduleNextCycle(delayMs) {
     } catch (e) {
       console.error(`[-] generálási hiba a ciklusban: ${e.message}`);
     }
-    const nextDelay = success ? (REGISTER_INTERVAL_HOURS * 3600 * 1000) : (10 * 60 * 1000);
-    scheduleNextCycle(nextDelay);
+    scheduleNextCycle(getNextDelayMs(success));
   }, delayMs);
 }
 
 app.listen(PORT, async () => {
   console.log(`[*] server running on port ${PORT}`);
-  setInterval(() => { refreshEpgCache(true); }, 3 * 3600000);
+  setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
   const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
   const cycleTargetMs = regMs + (REGISTER_INTERVAL_HOURS * 3600 * 1000);
