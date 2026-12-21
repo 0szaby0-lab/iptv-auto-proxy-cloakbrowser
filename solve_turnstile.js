@@ -116,21 +116,21 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 2;
+  const steps = 3;
   try {
     for (let s = 1; s <= steps; s++) {
       if (isAborted()) return;
       const t = s / steps;
       const x = startX + (cx - startX) * t;
       const y = startY + (cy - startY) * t;
-      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 20000);
-      await new Promise(r => setTimeout(r, 25 + Math.floor(Math.random() * 15)));
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 30000);
+      await new Promise(r => setTimeout(r, 15 + Math.floor(Math.random() * 10)));
     }
     if (isAborted()) return;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
     await new Promise(r => setTimeout(r, 55));
     if (isAborted()) return;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
   } catch (err) {
     if (!isAborted()) {
       console.log(`[CloakBrowser] Kattintás figyelmeztetés: ${err.message}`);
@@ -151,6 +151,7 @@ function createTurnstileSession(sessionOpts = {}) {
   let userDataDir = null;
   let chromeExited = false;
   let closing = false;
+  let usedInitialTab = false;
 
   const killChrome = () => {
     if (cdp) {
@@ -191,6 +192,7 @@ function createTurnstileSession(sessionOpts = {}) {
     userDataDir = `/tmp/cb_prof_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     fs.mkdirSync(userDataDir, { recursive: true });
     chromeExited = false;
+    usedInitialTab = false;
 
     const chromeArgs = [
       ...(opts.args || ['--no-sandbox']),
@@ -203,10 +205,6 @@ function createTurnstileSession(sessionOpts = {}) {
       '--disable-background-networking',
       '--disable-sync',
       '--disable-translate',
-      '--disable-breakpad',
-      '--no-pings',
-      '--disable-component-update',
-      '--disable-default-apps',
       '--no-first-run',
       '--mute-audio',
       '--renderer-process-limit=1',
@@ -276,6 +274,7 @@ function createTurnstileSession(sessionOpts = {}) {
     }, maxWallMs + 3000);
 
     let targetId = null;
+    let ownTarget = false;
     let sessionId = null;
     let consoleListener = null;
     let fetchListener = null;
@@ -288,8 +287,19 @@ function createTurnstileSession(sessionOpts = {}) {
 
       console.log(`[CloakBrowser] Turnstile megoldás (blank=${useBlank}, url=${targetUrl}, sitekey=${sitekey.slice(0, 12)}...)...`);
 
-      const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
-      targetId = created.targetId;
+      if (!usedInitialTab) {
+        usedInitialTab = true;
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        const pageTarget = targetInfos.find(t => t.type === 'page');
+        if (pageTarget) {
+          targetId = pageTarget.targetId;
+        }
+      }
+      if (!targetId) {
+        ownTarget = true;
+        const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
+        targetId = created.targetId;
+      }
 
       const attached = await cdp.send('Target.attachToTarget', {
         targetId,
@@ -299,18 +309,16 @@ function createTurnstileSession(sessionOpts = {}) {
 
       await cdp.send('Page.enable', {}, sessionId);
       await cdp.send('Runtime.enable', {}, sessionId);
-      if (process.env.CB_DEBUG_NET === '1') {
-        await cdp.send('Network.enable', {}, sessionId);
-        netListener = (ev, evSess) => {
-          if (evSess !== sessionId) return;
-          const st = ev.response && ev.response.status;
-          const u = ev.response && ev.response.url;
-          if (st >= 400 && u && u.includes('cloudflare')) {
-            console.log(`[CloakBrowser HTTP ${st}] ${u.slice(0, 120)}`);
-          }
-        };
-        cdp.on('Network.responseReceived', netListener);
-      }
+      await cdp.send('Network.enable', {}, sessionId);
+      netListener = (ev, evSess) => {
+        if (evSess !== sessionId) return;
+        const st = ev.response && ev.response.status;
+        const u = ev.response && ev.response.url;
+        if (st >= 400 && u && u.includes('cloudflare')) {
+          console.log(`[CloakBrowser HTTP ${st}] ${u.slice(0, 120)}`);
+        }
+      };
+      cdp.on('Network.responseReceived', netListener);
 
       consoleListener = (ev, evSess) => {
         if (evSess !== sessionId) return;
@@ -457,8 +465,12 @@ function createTurnstileSession(sessionOpts = {}) {
         if (consoleListener) cdp.off('Runtime.consoleAPICalled', consoleListener);
         if (fetchListener) cdp.off('Fetch.requestPaused', fetchListener);
         if (netListener) cdp.off('Network.responseReceived', netListener);
-        if (targetId) {
+        if (ownTarget && targetId) {
           await cdp.send('Target.closeTarget', { targetId }, undefined, 5000).catch(() => {});
+        } else if (sessionId) {
+          await cdp.send('Fetch.disable', {}, sessionId, 3000).catch(() => {});
+          await cdp.send('Page.navigate', { url: 'about:blank' }, sessionId, 5000).catch(() => {});
+          await cdp.send('Target.detachFromTarget', { sessionId }, undefined, 3000).catch(() => {});
         }
       } else if (!solved) {
         // Sikertelen megoldásnál friss Chrome példányt kényszerítünk a következő próbálkozásra
