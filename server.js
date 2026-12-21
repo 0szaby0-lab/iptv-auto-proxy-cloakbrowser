@@ -1325,8 +1325,28 @@ app.get('/diag-ts', async (req, res) => {
   const action = site === 'iptvload' ? null : 'smailpro_auto';
   const t0 = Date.now();
   try {
-    const tok = await solveTurnstileWithCloakBrowser(url, { sitekey, action, useBlank: true });
-    res.json({ site, ok: Boolean(tok), len: tok ? tok.length : 0, ms: Date.now() - t0 });
+    if (req.query.mode === 'cfsolve') {
+      const cfsolveBin = path.join(__dirname, 'cfsolve');
+      const profilePath = path.join(__dirname, 'profiles', 'safari-26-ios.json');
+      const tmpDir = path.join('/tmp', `cfs_diag_${Date.now()}`);
+      const args = ['--page', url, tmpDir, '--solve', '--sitekey', sitekey, '--blank-page', '--fingerprint', profilePath];
+      if (action) args.push('--action', action);
+      const out = await new Promise((resolve) => {
+        execFile(cfsolveBin, args, { timeout: 60000 }, (err, stdout, stderr) => {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+          resolve({ err: err ? err.message : null, stdout: (stdout || '').slice(-300), stderr: (stderr || '').slice(-300) });
+        });
+      });
+      return res.json({ mode: 'cfsolve', site, ms: Date.now() - t0, ...out });
+    }
+    const useBlank = req.query.blank !== '0';
+    const initialClickDelayMs = Number(req.query.delay || 11000);
+    const clickCooldownMs = Number(req.query.cooldown || 16000);
+    const maxOldSpaceMb = Number(req.query.v8 || 96);
+    const tok = await solveTurnstileWithCloakBrowser(url, {
+      sitekey, action, useBlank, initialClickDelayMs, clickCooldownMs, maxOldSpaceMb
+    });
+    res.json({ site, useBlank, initialClickDelayMs, maxOldSpaceMb, ok: Boolean(tok), len: tok ? tok.length : 0, ms: Date.now() - t0 });
   } catch (e) {
     res.status(500).json({ site, ok: false, error: e.message, ms: Date.now() - t0 });
   }
