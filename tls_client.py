@@ -2,6 +2,7 @@
 # /storage/emulated/0/Download/iptv/tls_client.py
 # High-speed Cloudflare-bypassing HTTP client for server.js using curl_cffi Chrome 120
 
+import os
 import sys
 import json
 from curl_cffi import requests
@@ -31,12 +32,16 @@ def handle_request():
                     k, v = item.strip().split("=", 1)
                     session.cookies.set(k, v)
 
+        proxy_url = os.environ.get("PROXY_URL") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+
         res = session.request(
             method=method,
             url=url,
             headers=headers,
             data=data,
             json=json_data,
+            proxies=proxies,
             timeout=timeout
         )
 

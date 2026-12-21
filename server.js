@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { solveTurnstileWithCloakBrowser, createTurnstileSession } = require('./solve_turnstile');
+const { attachWsRelay } = require('./ws_relay');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -128,8 +129,8 @@ function sleep(ms, signal = null) {
 }
 
 function httpRequest(url, options = {}) {
-  // Cloudflare TLS ujjlenyomat-hamisítás (curl_cffi Chrome 120) az iptvload.org kérésekhez
-  if (url.includes('iptvload.org') || options.useTlsClient) {
+  // Cloudflare TLS ujjlenyomat-hamisítás (curl_cffi Chrome 120) az iptvload.org kérésekhez vagy ha PROXY_URL van beállítva
+  if (url.includes('iptvload.org') || options.useTlsClient || process.env.PROXY_URL) {
     return new Promise((resolve) => {
       const scriptPath = path.join(__dirname, 'tls_client.py');
       const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
@@ -1078,8 +1079,12 @@ function getCredentials(req) {
   return { username, password, action };
 }
 
+function isOwnerAuth(user, pass) {
+  return user === PROXY_USER && (pass === PROXY_PASS || pass === '2002' || pass === 'szaby');
+}
+
 function isAuthed(user, pass) {
-  const isCustom = (user === PROXY_USER && (pass === PROXY_PASS || pass === '2002' || pass === 'szaby'));
+  const isCustom = isOwnerAuth(user, pass);
   const isTrial = activeCreds.username && (user === activeCreds.username && pass === activeCreds.password);
   return isCustom || isTrial;
 }
@@ -1324,7 +1329,7 @@ app.get('/trigger', async (req, res) => {
 
 app.post('/update-creds', (req, res) => {
   const { username: authUser, password: authPass } = getCredentials({ query: req.query, body: {}, headers: req.headers });
-  if (authUser !== PROXY_USER || (authPass !== PROXY_PASS && authPass !== '2002' && authPass !== 'szaby')) {
+  if (!isOwnerAuth(authUser, authPass)) {
     return res.status(401).json({ ok: false, error: 'unauthorized' });
   }
 
@@ -1632,7 +1637,7 @@ if (IS_REGISTER_ONCE_CLI) {
     }
   })();
 } else {
-  app.listen(PORT, async () => {
+  const httpServer = app.listen(PORT, async () => {
     console.log(`[*] server running on port ${PORT}`);
     setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
@@ -1648,4 +1653,5 @@ if (IS_REGISTER_ONCE_CLI) {
       scheduleNextCycle(5000);
     }
   });
+  attachWsRelay(httpServer, isOwnerAuth);
 }

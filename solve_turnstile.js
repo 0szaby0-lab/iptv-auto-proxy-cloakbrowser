@@ -209,6 +209,7 @@ function createTurnstileSession(sessionOpts = {}) {
       '--mute-audio',
       '--renderer-process-limit=1',
       `--js-flags=--max-old-space-size=${maxOldSpaceMb}`,
+      process.env.PROXY_URL ? `--proxy-server=${process.env.PROXY_URL}` : '',
       'about:blank'
     ].filter(Boolean);
 

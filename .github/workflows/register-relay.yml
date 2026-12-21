@@ -1,0 +1,56 @@
+name: Register IPTV via Render Relay
+
+on:
+  workflow_dispatch:
+
+jobs:
+  register-via-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and CloakBrowser
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libx11-xcb1 fonts-liberation || true
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2 || true
+          pip install -q curl_cffi
+          npm install --omit=dev --no-audit --no-fund
+          npx cloakbrowser install
+
+      - name: Run registration through Render WebSocket relay
+        env:
+          CLOAKBROWSER_SUPPRESS_FONT_WARNING: '1'
+          RELAY_WS_URL: 'wss://iptv-auto-register.onrender.com/ws-relay'
+          LOCAL_PROXY_PORT: '8888'
+          PROXY_USER: 'szaby'
+          PROXY_PASS: '2002'
+        run: |
+          node local_proxy.js > local_proxy.log 2>&1 &
+          PROXY_PID=$!
+          trap 'kill $PROXY_PID 2>/dev/null || true; echo "=== local_proxy.log ==="; cat local_proxy.log || true' EXIT
+
+          for i in $(seq 1 20); do
+            if node -e "const n=require('net');const s=n.connect(8888,'127.0.0.1',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));" 2>/dev/null; then
+              echo "[*] local_proxy listening on 127.0.0.1:8888"
+              break
+            fi
+            sleep 0.5
+          done
+
+          PROXY_URL=http://127.0.0.1:8888 timeout 180 node server.js --register-once
+
+          echo "[*] Pushing active_creds.json to Render /update-creds..."
+          curl -fsS -X POST -H "Content-Type: application/json" \
+            -d @active_creds.json \
+            "https://iptv-auto-register.onrender.com/update-creds?username=${PROXY_USER}&password=${PROXY_PASS}"
+          echo ""
