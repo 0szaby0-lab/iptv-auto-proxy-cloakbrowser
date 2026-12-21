@@ -143,7 +143,7 @@ function createTurnstileSession(sessionOpts = {}) {
   const headless = sessionOpts.headless !== undefined
     ? Boolean(sessionOpts.headless)
     : process.env.CB_HEADLESS !== 'false';
-  const windowSize = sessionOpts.windowSize || '1024,768';
+  const windowSize = sessionOpts.windowSize || process.env.CB_WINDOW_SIZE || '1024,768';
   const maxOldSpaceMb = Number(sessionOpts.maxOldSpaceMb || 96);
 
   let proc = null;
@@ -254,7 +254,7 @@ function createTurnstileSession(sessionOpts = {}) {
     const action = options.action || null;
     const callSignal = options.signal || signal;
     const maxWallMs = Number(options.maxWallMs || 95000);
-    const initialClickDelayMs = Number(options.initialClickDelayMs || 11000);
+    const initialClickDelayMs = Number(options.initialClickDelayMs || process.env.CB_CLICK_DELAY_MS || 11000);
     const clickCooldownMs = Number(options.clickCooldownMs || 16000);
     const pollIntervalMs = Number(options.pollIntervalMs || 1000);
     const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
@@ -365,19 +365,21 @@ function createTurnstileSession(sessionOpts = {}) {
       await cdp.send('Page.navigate', { url: targetUrl }, sessionId, 15000);
       await new Promise(r => setTimeout(r, 1500));
 
-      const fpEv = await cdp.send('Runtime.evaluate', {
-        expression: `(() => {
-          try {
-            const c = document.createElement('canvas');
-            const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
-            const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
-            const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl ? gl.getParameter(gl.RENDERER) : 'no_gl');
-            return JSON.stringify({ gl: renderer, wd: navigator.webdriver, ua: navigator.userAgent.slice(0, 60) });
-          } catch (e) { return e.message; }
-        })()`
-      }, sessionId, 5000).catch(() => null);
-      if (fpEv && fpEv.result && fpEv.result.value) {
-        console.log(`[CloakBrowser FP] ${fpEv.result.value}`);
+      if (process.env.CB_SKIP_FP !== '1') {
+        const fpEv = await cdp.send('Runtime.evaluate', {
+          expression: `(() => {
+            try {
+              const c = document.createElement('canvas');
+              const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+              const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+              const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl ? gl.getParameter(gl.RENDERER) : 'no_gl');
+              return JSON.stringify({ gl: renderer, wd: navigator.webdriver, ua: navigator.userAgent.slice(0, 60) });
+            } catch (e) { return e.message; }
+          })()`
+        }, sessionId, 5000).catch(() => null);
+        if (fpEv && fpEv.result && fpEv.result.value) {
+          console.log(`[CloakBrowser FP] ${fpEv.result.value}`);
+        }
       }
 
       if (!useBlank && !isAborted()) {

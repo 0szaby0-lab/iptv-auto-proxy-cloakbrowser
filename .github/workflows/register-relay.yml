@@ -31,6 +31,9 @@ jobs:
         env:
           CLOAKBROWSER_SUPPRESS_FONT_WARNING: '1'
           DISABLE_BROWSER_PROXY: '1'
+          CB_WINDOW_SIZE: '1280,800'
+          CB_CLICK_DELAY_MS: '4500'
+          CB_SKIP_FP: '1'
           RELAY_WS_URL: 'wss://iptv-auto-register.onrender.com/ws-relay'
           LOCAL_PROXY_PORT: '8888'
           PROXY_USER: 'szaby'
