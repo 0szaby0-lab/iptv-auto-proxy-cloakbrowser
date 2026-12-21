@@ -92,27 +92,33 @@ class SimpleCdpClient {
 async function moveAndClick(cdp, sessionId, cx, cy, isAborted) {
   const startX = 90 + Math.random() * 80;
   const startY = 90 + Math.random() * 80;
-  const steps = 5;
-  for (let s = 1; s <= steps; s++) {
+  const steps = 3;
+  try {
+    for (let s = 1; s <= steps; s++) {
+      if (isAborted()) return;
+      const t = s / steps;
+      const x = startX + (cx - startX) * t;
+      const y = startY + (cy - startY) * t;
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 30000);
+      await new Promise(r => setTimeout(r, 15 + Math.floor(Math.random() * 10)));
+    }
     if (isAborted()) return;
-    const t = s / steps;
-    const x = startX + (cx - startX) * t;
-    const y = startY + (cy - startY) * t;
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, sessionId, 20000);
-    await new Promise(r => setTimeout(r, 15 + Math.floor(Math.random() * 10)));
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
+    await new Promise(r => setTimeout(r, 55));
+    if (isAborted()) return;
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 30000);
+  } catch (err) {
+    if (!isAborted()) {
+      console.log(`[CloakBrowser] Kattintás figyelmeztetés: ${err.message}`);
+    }
   }
-  if (isAborted()) return;
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
-  await new Promise(r => setTimeout(r, 55));
-  if (isAborted()) return;
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 }, sessionId, 20000);
 }
 
 async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, options = {}) {
   const sitekey = options.sitekey || DEFAULT_SITEKEY;
   const action = options.action || null;
   const signal = options.signal || null;
-  const maxWallMs = Number(options.maxWallMs || 90000);
+  const maxWallMs = Number(options.maxWallMs || 95000);
   const useBlank = options.useBlank !== undefined ? Boolean(options.useBlank) : true;
   const headless = options.headless !== undefined
     ? Boolean(options.headless)
@@ -294,6 +300,8 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
 
     let seenAtMs = null;
     let lastClickMs = 0;
+    let clickCount = 0;
+    const maxClicks = 3;
     let lastTsStatus = '';
     let errSinceMs = null;
 
@@ -348,7 +356,8 @@ async function solveTurnstileWithCloakBrowser(targetUrl = DEFAULT_TARGET_URL, op
           seenAtMs = now;
           console.log(`[CloakBrowser] Widget látható (${Math.round(state.rect.w)}x${Math.round(state.rect.h)}) @ ${elapsedSec}s`);
         }
-        if (now - seenAtMs >= 3500 && now - lastClickMs >= 16000) {
+        if (clickCount < maxClicks && now - seenAtMs >= 4500 && now - lastClickMs >= 20000) {
+          clickCount++;
           const cx = state.rect.x + 25 + Math.random() * 6;
           const cy = state.rect.y + state.rect.h / 2 + (Math.random() - 0.5) * 4;
           console.log(`[CloakBrowser] Turnstile checkbox kattintás (${cx.toFixed(1)}, ${cy.toFixed(1)})...`);

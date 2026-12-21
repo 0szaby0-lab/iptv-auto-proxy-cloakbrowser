@@ -512,13 +512,18 @@ async function doHttpRegistration(mailAccount, firstName, lastName, country, dev
   return { success: formSuccess, cookieHeader: getCookieHeader(), submitBody: submitRes.body };
 }
 
-// ─── SmailPro API (valódi Gmail pool, Turnstile x-captcha bypass) ───
+// ─── SmailPro API (valódi Outlook/Gmail pool, Turnstile x-captcha bypass) ───
 const SMAILPRO_SITEKEY = '0x4AAAAAAABIS_gEec2IwOhI';
 const SMAILPRO_URL = 'https://smailpro.com/temporary-email';
+const SMAILPRO_DOMAINS = ['hotmail.com', 'googlemail.com'];
 
-async function generateSmailProAccount(signal = null) {
+function getSmailProApiGroup(address) {
+  return /@(outlook|hotmail)\./i.test(address || '') ? 'temp_outlook' : 'temp_gmail';
+}
+
+async function generateSmailProAccount(signal = null, domain = 'hotmail.com') {
   if (signal && signal.aborted) return null;
-  console.log(`[*] SmailPro Gmail fiók igénylése...`);
+  console.log(`[*] SmailPro fiók igénylése (${domain})...`);
   const tsToken = await getTurnstileToken(SMAILPRO_URL, SMAILPRO_SITEKEY, 'smailpro_auto', signal);
   if (signal && signal.aborted) return null;
   if (!tsToken) {
@@ -526,7 +531,7 @@ async function generateSmailProAccount(signal = null) {
     return null;
   }
 
-  const createUrl = 'https://smailpro.com/app/create?username=random&type=alias&domain=gmail.com&server=1';
+  const createUrl = `https://smailpro.com/app/create?username=random&type=alias&domain=${encodeURIComponent(domain)}&server=1`;
   const res = await httpRequest(createUrl, {
     method: 'GET',
     headers: {
@@ -542,13 +547,15 @@ async function generateSmailProAccount(signal = null) {
       const data = JSON.parse(res.body);
       const email = data.address || data.email;
       if (email && email.includes('@')) {
-        console.log(`[+] SmailPro Gmail sikeresen legenerálva: ${email}`);
+        console.log(`[+] SmailPro fiók sikeresen legenerálva: ${email}`);
         return {
           provider: 'smailpro',
+          domain,
           address: email,
           key: data.key || '',
+          timestamp: data.timestamp || Math.floor(Date.now() / 1000),
           createdAt: Date.now(),
-          createdAtSeconds: Math.floor(Date.now() / 1000)
+          createdAtSeconds: data.timestamp || Math.floor(Date.now() / 1000)
         };
       }
       console.log(`[-] SmailPro válasz nem tartalmazott emailt: ${res.body.substring(0, 150)}`);
@@ -572,7 +579,7 @@ async function checkSmailProInbox(account) {
       },
       body: JSON.stringify([{
         address: account.address,
-        timestamp: Math.floor((account.createdAt || Date.now()) / 1000),
+        timestamp: account.timestamp || Math.floor((account.createdAt || Date.now()) / 1000),
         key: account.key || ''
       }])
     });
@@ -587,7 +594,8 @@ async function checkSmailProInbox(account) {
       return [];
     }
 
-    const mailRes = await httpRequest(`https://api.sonjj.com/v1/temp_gmail/inbox?payload=${encodeURIComponent(item.payload)}`, {
+    const apiGroup = getSmailProApiGroup(account.address);
+    const mailRes = await httpRequest(`https://api.sonjj.com/v1/${apiGroup}/inbox?payload=${encodeURIComponent(item.payload)}`, {
       method: 'GET',
       headers: {
         'Accept': 'application/json',
@@ -615,7 +623,9 @@ async function checkSmailProInbox(account) {
 
 async function readSmailProMessage(account, msgId) {
   try {
-    const payloadRes = await httpRequest('https://smailpro.com/app/payload?url=' + encodeURIComponent('https://api.sonjj.com/v1/temp_gmail/message') + '&email=' + encodeURIComponent(account.address) + '&mid=' + encodeURIComponent(msgId), {
+    const apiGroup = getSmailProApiGroup(account.address);
+    const msgUrl = `https://api.sonjj.com/v1/${apiGroup}/message`;
+    const payloadRes = await httpRequest('https://smailpro.com/app/payload?url=' + encodeURIComponent(msgUrl) + '&email=' + encodeURIComponent(account.address) + '&mid=' + encodeURIComponent(msgId), {
       method: 'GET',
       headers: {
         'Referer': SMAILPRO_URL,
@@ -623,7 +633,7 @@ async function readSmailProMessage(account, msgId) {
       }
     });
     if (payloadRes.status === 200 && payloadRes.body) {
-      const msgRes = await httpRequest('https://api.sonjj.com/v1/temp_gmail/message?payload=' + encodeURIComponent(payloadRes.body.trim()), {
+      const msgRes = await httpRequest(`${msgUrl}?payload=` + encodeURIComponent(payloadRes.body.trim()), {
         method: 'GET',
         headers: {
           'Referer': SMAILPRO_URL,
@@ -662,15 +672,15 @@ async function deleteSmailProAccount(account) {
   }
 }
 
-// ─── temp email (SmailPro Gmail pool) ─────────────────────────────
+// ─── temp email (SmailPro Outlook/Gmail pool) ──────────────────────
 
-async function createTempMailAccount(signal = null) {
+async function createTempMailAccount(signal = null, domain = 'hotmail.com') {
   for (let retry = 1; retry <= 3; retry++) {
     if (signal && signal.aborted) return null;
-    const smailAcc = await generateSmailProAccount(signal);
+    const smailAcc = await generateSmailProAccount(signal, domain);
     if (smailAcc) return smailAcc;
     if (signal && signal.aborted) return null;
-    console.log(`[-] SmailPro próbálkozás retry ${retry}/3...`);
+    console.log(`[-] SmailPro próbálkozás (${domain}) retry ${retry}/3...`);
     await sleep(2000 * retry, signal);
   }
   return null;
@@ -710,13 +720,14 @@ async function doRegistration(signal = null) {
       throw new Error('Registration aborted (timeout)');
     }
     try {
-      console.log(`\n[*] Registration cycle attempt ${regAttempt}/6...`);
-      mailAccount = await createTempMailAccount(signal);
+      const targetDomain = SMAILPRO_DOMAINS[(regAttempt - 1) % SMAILPRO_DOMAINS.length];
+      console.log(`\n[*] Registration cycle attempt ${regAttempt}/6 (domain: ${targetDomain})...`);
+      mailAccount = await createTempMailAccount(signal, targetDomain);
       if (signal && signal.aborted) {
         throw new Error('Registration aborted (timeout)');
       }
       if (!mailAccount) {
-        console.log(`[-] Nem sikerült SmailPro Gmail fiókot generálni, újrapróbálás...`);
+        console.log(`[-] Nem sikerült SmailPro fiókot generálni (${targetDomain}), újrapróbálás...`);
         await sleep(3000, signal);
         continue;
       }
@@ -795,7 +806,6 @@ async function doRegistration(signal = null) {
               activeCreds.portalUrl = `${serverList[0]}/get.php?username=${activeCreds.username}&password=${activeCreds.password}&type=m3u_plus&output=ts`;
               activeCreds.registeredAt = new Date().toISOString();
               foundCreds = true;
-              break;
             } else if (tData.state === 'pending') {
               consecutivePending++;
               if (consecutivePending >= 20) {
@@ -1283,7 +1293,7 @@ app.get('/status', (req, res) => {
 });
 
 app.get('/trigger', async (req, res) => {
-  if (isRegistering && (Date.now() - registrationStartedAt < 12 * 60 * 1000)) {
+  if (isRegistering && (Date.now() - registrationStartedAt < 15 * 60 * 1000)) {
     return res.json({ status: 'already_running', message: 'A regisztrációs folyamat már fut a háttérben. Kövesd a /logs végponton.' });
   }
   res.json({ status: 'started', message: 'Regisztráció manuálisan elindítva. Kövesd a /logs végponton.' });
@@ -1462,7 +1472,7 @@ app.get('/:user/:pass/:stream', (req, res, next) => {
 });
 
 
-const OVERALL_REG_TIMEOUT_MS = 12 * 60 * 1000;
+const OVERALL_REG_TIMEOUT_MS = 15 * 60 * 1000;
 let isRegistering = false;
 let registrationStartedAt = 0;
 let activeRegController = null;
@@ -1472,7 +1482,7 @@ async function runRegistration() {
     return false;
   }
   if (isRegistering) {
-    console.log(`[!] Előző regisztráció beragadt >12 perce, megszakítás és zárolás feloldása!`);
+    console.log(`[!] Előző regisztráció beragadt >15 perce, megszakítás és zárolás feloldása!`);
     if (activeRegController) {
       try { activeRegController.abort(new Error('Stale lock override')); } catch {}
     }
@@ -1484,13 +1494,13 @@ async function runRegistration() {
   let timedOut = false;
   const overallTimer = setTimeout(() => {
     timedOut = true;
-    controller.abort(new Error('Registration overall timeout (12m)'));
+    controller.abort(new Error('Registration overall timeout (15m)'));
   }, OVERALL_REG_TIMEOUT_MS);
   try {
     return await doRegistration(controller.signal);
   } catch (err) {
     if (timedOut) {
-      throw new Error('Registration overall timeout (12m)');
+      throw new Error('Registration overall timeout (15m)');
     }
     throw err;
   } finally {
