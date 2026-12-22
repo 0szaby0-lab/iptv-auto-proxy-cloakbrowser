@@ -154,15 +154,24 @@ function createTurnstileSession(sessionOpts = {}) {
   let usedInitialTab = false;
 
   const killChrome = () => {
-    if (cdp) {
-      cdp.close();
-      cdp = null;
-    }
-    if (proc) {
-      try { proc.kill('SIGKILL'); } catch {}
-      proc = null;
-    }
+    const activeCdp = cdp;
+    const activeProc = proc;
+    cdp = null;
+    proc = null;
     chromeExited = true;
+    if (activeCdp) {
+      if (!activeCdp.closed) {
+        try { activeCdp.send('Browser.close', {}, undefined, 1500).catch(() => {}); } catch {}
+      }
+      setTimeout(() => {
+        try { activeCdp.close(); } catch {}
+        if (activeProc) {
+          try { activeProc.kill('SIGKILL'); } catch {}
+        }
+      }, 300);
+    } else if (activeProc) {
+      try { activeProc.kill('SIGKILL'); } catch {}
+    }
   };
 
   const onSessionAbort = () => {
@@ -194,8 +203,12 @@ function createTurnstileSession(sessionOpts = {}) {
     chromeExited = false;
     usedInitialTab = false;
 
+    const fpPlatform = process.env.CB_FP_PLATFORM || (process.platform === 'linux' ? 'linux' : '');
+    const baseArgs = (opts.args || ['--no-sandbox']).filter(a => !(fpPlatform && String(a).startsWith('--fingerprint-platform=')));
+
     const chromeArgs = [
-      ...(opts.args || ['--no-sandbox']),
+      ...baseArgs,
+      fpPlatform ? `--fingerprint-platform=${fpPlatform}` : '',
       headless ? '--headless=new' : '',
       `--user-data-dir=${userDataDir}`,
       '--remote-debugging-port=0',
@@ -213,7 +226,7 @@ function createTurnstileSession(sessionOpts = {}) {
       'about:blank'
     ].filter(Boolean);
 
-    console.log(`[CloakBrowser] Közös Chrome indítás (${windowSize}, V8=${maxOldSpaceMb}MB, headless=${headless})...`);
+    console.log(`[CloakBrowser] Közös Chrome indítás (${windowSize}, V8=${maxOldSpaceMb}MB, headless=${headless}, fp=${fpPlatform || 'default'})...`);
     const currentProc = spawn(opts.executablePath, chromeArgs, {
       stdio: ['ignore', 'ignore', 'pipe'],
       env: opts.env || process.env
