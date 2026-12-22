@@ -1421,7 +1421,9 @@ async function generateM3U(req, res) {
       return res.send(m3uCache.data);
     }
 
-    const host = `${req.protocol}://${req.get('host')}`;
+    const host = process.env.PUBLIC_BASE_URL
+      ? process.env.PUBLIC_BASE_URL.replace(/\/$/, '')
+      : `${req.protocol}://${req.get('host')}`;
     const [catsRes, streamsRes] = await Promise.all([
       fetch(`${server}/player_api.php?username=${activeCreds.username}&password=${activeCreds.password}&action=get_live_categories`),
       fetch(`${server}/player_api.php?username=${activeCreds.username}&password=${activeCreds.password}&action=get_live_streams`)
@@ -1465,13 +1467,9 @@ app.all('/get.php', (req, res) => {
   const searchParams = new URLSearchParams(allParams);
 
   const upstreamUrl = `${server}/get.php?${searchParams.toString()}`;
-  const parsed = new URL(upstreamUrl);
-  const client = parsed.protocol === 'https:' ? https : http;
+  const client = upstreamUrl.startsWith('https:') ? https : http;
 
-  const proxyReq = client.request({
-    hostname: parsed.hostname,
-    port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-    path: parsed.pathname + parsed.search,
+  const proxyReq = client.request(upstreamUrl, {
     method: 'GET',
     headers: {
       'User-Agent': req.headers['user-agent'] || 'IPTVSmartersPro/3.1.5',
