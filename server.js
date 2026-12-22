@@ -169,8 +169,12 @@ function httpRequest(url, options = {}) {
   }
 
   return new Promise((resolve, reject) => {
-    const client = url.startsWith('https:') ? https : http;
+    const parsed = new URL(url);
+    const client = parsed.protocol === 'https:' ? https : http;
     const reqOptions = {
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.pathname + parsed.search,
       method: options.method || 'GET',
       timeout: options.timeout || 20000,
       headers: {
@@ -179,7 +183,7 @@ function httpRequest(url, options = {}) {
       }
     };
 
-    const req = client.request(url, reqOptions, (res) => {
+    const req = client.request(reqOptions, (res) => {
       let data = '';
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         const redirectUrl = new URL(res.headers.location, url).toString();
@@ -1025,7 +1029,10 @@ function proxyRequest(upstreamUrl, req, res) {
     'Accept-Encoding': req.headers['accept-encoding'] || 'gzip, deflate'
   };
 
-  const proxyReq = client.request(upstreamUrl, {
+  const proxyReq = client.request({
+    hostname: parsed.hostname,
+    port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+    path: parsed.pathname + parsed.search,
     method: 'GET',
     headers: reqHeaders
   }, (proxyRes) => {
@@ -1160,28 +1167,15 @@ async function refreshEpgCache(force = false) {
       const upstreamEpgUrl = `${server}/xmltv.php?username=${activeCreds.username}&password=${activeCreds.password}`;
       console.log(`[*] refreshing EPG cache from ${server}...`);
 
-      const openHttpStream = (targetUrl, headers, redirectsLeft = 5) => new Promise((resolve, reject) => {
-        const client = targetUrl.startsWith('https:') ? https : http;
-        const req = client.get(targetUrl, { headers, timeout: 60000 }, (resp) => {
-          if ([301, 302, 307, 308].includes(resp.statusCode) && resp.headers.location && redirectsLeft > 0) {
-            resp.resume();
-            const nextUrl = new URL(resp.headers.location, targetUrl).toString();
-            return openHttpStream(nextUrl, headers, redirectsLeft - 1).then(resolve, reject);
-          }
-          resolve(resp);
-        });
-        req.on('timeout', () => req.destroy(new Error('EPG request timeout')));
-        req.on('error', reject);
+      const resp = await fetch(upstreamEpgUrl, {
+        headers: {
+          'User-Agent': 'IPTVSmartersPro/3.1.5',
+          'Accept': 'application/xml, text/xml, */*'
+        }
       });
 
-      const src = await openHttpStream(upstreamEpgUrl, {
-        'User-Agent': 'IPTVSmartersPro/3.1.5',
-        'Accept': 'application/xml, text/xml, */*'
-      });
-
-      if (src.statusCode < 200 || src.statusCode >= 300) {
-        src.resume();
-        console.error(`[-] EPG upstream error: HTTP ${src.statusCode}`);
+      if (!resp.ok) {
+        console.error(`[-] EPG upstream error: HTTP ${resp.status}`);
         return meta;
       }
 
@@ -1190,6 +1184,7 @@ async function refreshEpgCache(force = false) {
       let rawSize = 0;
 
       try {
+        const src = Readable.fromWeb(resp.body);
         const passRaw = new PassThrough();
         const passGz = new PassThrough();
 
@@ -1421,9 +1416,7 @@ async function generateM3U(req, res) {
       return res.send(m3uCache.data);
     }
 
-    const host = process.env.PUBLIC_BASE_URL
-      ? process.env.PUBLIC_BASE_URL.replace(/\/$/, '')
-      : `${req.protocol}://${req.get('host')}`;
+    const host = `${req.protocol}://${req.get('host')}`;
     const [catsRes, streamsRes] = await Promise.all([
       fetch(`${server}/player_api.php?username=${activeCreds.username}&password=${activeCreds.password}&action=get_live_categories`),
       fetch(`${server}/player_api.php?username=${activeCreds.username}&password=${activeCreds.password}&action=get_live_streams`)
@@ -1467,9 +1460,13 @@ app.all('/get.php', (req, res) => {
   const searchParams = new URLSearchParams(allParams);
 
   const upstreamUrl = `${server}/get.php?${searchParams.toString()}`;
-  const client = upstreamUrl.startsWith('https:') ? https : http;
+  const parsed = new URL(upstreamUrl);
+  const client = parsed.protocol === 'https:' ? https : http;
 
-  const proxyReq = client.request(upstreamUrl, {
+  const proxyReq = client.request({
+    hostname: parsed.hostname,
+    port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+    path: parsed.pathname + parsed.search,
     method: 'GET',
     headers: {
       'User-Agent': req.headers['user-agent'] || 'IPTVSmartersPro/3.1.5',
@@ -1668,9 +1665,8 @@ if (IS_REGISTER_ONCE_CLI) {
     }
   })();
 } else {
-  const HOST = process.env.HOST || undefined;
-  app.listen(PORT, HOST, async () => {
-    console.log(`[*] server running on ${HOST || '0.0.0.0'}:${PORT}`);
+  app.listen(PORT, async () => {
+    console.log(`[*] server running on port ${PORT}`);
     setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
     const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
