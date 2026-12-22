@@ -1665,8 +1665,9 @@ if (IS_REGISTER_ONCE_CLI) {
     }
   })();
 } else {
-  app.listen(PORT, async () => {
-    console.log(`[*] server running on port ${PORT}`);
+  const HOST = process.env.HOST || undefined;
+  app.listen(PORT, HOST, async () => {
+    console.log(`[*] server running on ${HOST || '0.0.0.0'}:${PORT}`);
     setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
     const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
