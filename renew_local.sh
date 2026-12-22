@@ -34,6 +34,16 @@ echo "[*] Feltöltés élő Renderre (/update-creds)..."
 RESP=$(curl -s -X POST -H "Content-Type: application/json" -d @"$CREDS_FILE" "$RENDER_UPDATE_URL" || true)
 echo "[*] Render válasz: $RESP"
 
+if [ -f "$HOME/.iptv_extra_targets" ]; then
+  while IFS= read -r EXTRA_URL || [ -n "$EXTRA_URL" ]; do
+    EXTRA_URL=$(echo "$EXTRA_URL" | tr -d '\r\n' | xargs)
+    [ -z "$EXTRA_URL" ] && continue
+    echo "[*] Feltöltés extra célra (/update-creds)..."
+    ERESP=$(curl -s -X POST -H "Content-Type: application/json" -d @"$CREDS_FILE" "$EXTRA_URL" || true)
+    echo "[*] Extra válasz: $ERESP"
+  done < "$HOME/.iptv_extra_targets"
+fi
+
 AUTH_PREFIX=""
 if [ -f "$HOME/.iptv_git_auth" ]; then
   AUTH_PREFIX=$(cat "$HOME/.iptv_git_auth" | tr -d '\r\n')
