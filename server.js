@@ -5,14 +5,13 @@ const express = require('express');
 const https = require('https');
 const http = require('http');
 const zlib = require('zlib');
-const { promisify } = require('util');
-const gzipAsync = promisify(zlib.gzip);
+const { Readable, PassThrough } = require('stream');
+const { pipeline } = require('stream/promises');
 const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
 const { solveTurnstileWithCloakBrowser, createTurnstileSession } = require('./solve_turnstile');
-const { attachWsRelay } = require('./ws_relay');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -1180,29 +1179,58 @@ async function refreshEpgCache(force = false) {
         return meta;
       }
 
-      const rawBuf = Buffer.from(await resp.arrayBuffer());
-      if (rawBuf.length < 10000) {
-        console.error(`[-] EPG upstream payload too small (${rawBuf.length} bytes), ignoring`);
-        return meta;
+      const tmpRaw = `${EPG_CACHE_FILE}.tmp`;
+      const tmpGz = `${EPG_CACHE_GZ_FILE}.tmp`;
+      let rawSize = 0;
+
+      try {
+        const src = Readable.fromWeb(resp.body);
+        const passRaw = new PassThrough();
+        const passGz = new PassThrough();
+
+        src.on('data', (chunk) => {
+          rawSize += chunk.length;
+        });
+        src.on('error', (err) => {
+          passRaw.destroy(err);
+          passGz.destroy(err);
+        });
+        src.pipe(passRaw);
+        src.pipe(passGz);
+
+        await Promise.all([
+          pipeline(passRaw, fs.createWriteStream(tmpRaw)),
+          pipeline(passGz, zlib.createGzip({ level: 6 }), fs.createWriteStream(tmpGz))
+        ]);
+
+        if (rawSize < 10000) {
+          console.error(`[-] EPG upstream payload too small (${rawSize} bytes), ignoring`);
+          try { fs.unlinkSync(tmpRaw); } catch {}
+          try { fs.unlinkSync(tmpGz); } catch {}
+          return meta;
+        }
+
+        const gzSize = fs.statSync(tmpGz).size;
+        fs.renameSync(tmpRaw, EPG_CACHE_FILE);
+        fs.renameSync(tmpGz, EPG_CACHE_GZ_FILE);
+
+        const newMeta = {
+          fetchedAt: now,
+          lastModified: new Date(now).toUTCString(),
+          etag: `"${now}-${rawSize}"`,
+          rawSize,
+          gzSize,
+          upstreamUser: activeCreds.username
+        };
+
+        fs.writeFileSync(EPG_CACHE_META_FILE, JSON.stringify(newMeta, null, 2));
+        console.log(`[+] EPG cache updated (stream): ${(rawSize / 1048576).toFixed(1)} MB raw, ${(gzSize / 1048576).toFixed(1)} MB gzip`);
+        return newMeta;
+      } catch (streamErr) {
+        try { fs.unlinkSync(tmpRaw); } catch {}
+        try { fs.unlinkSync(tmpGz); } catch {}
+        throw streamErr;
       }
-
-      const gzBuf = await gzipAsync(rawBuf, { level: 6 });
-
-      fs.writeFileSync(EPG_CACHE_FILE, rawBuf);
-      fs.writeFileSync(EPG_CACHE_GZ_FILE, gzBuf);
-
-      const newMeta = {
-        fetchedAt: now,
-        lastModified: new Date(now).toUTCString(),
-        etag: `"${now}-${rawBuf.length}"`,
-        rawSize: rawBuf.length,
-        gzSize: gzBuf.length,
-        upstreamUser: activeCreds.username
-      };
-
-      fs.writeFileSync(EPG_CACHE_META_FILE, JSON.stringify(newMeta, null, 2));
-      console.log(`[+] EPG cache updated: ${(rawBuf.length / 1048576).toFixed(1)} MB raw, ${(gzBuf.length / 1048576).toFixed(1)} MB gzip`);
-      return newMeta;
     } catch (err) {
       console.error(`[-] EPG cache refresh failed: ${err.message}`);
       return loadEpgMeta();
@@ -1637,7 +1665,7 @@ if (IS_REGISTER_ONCE_CLI) {
     }
   })();
 } else {
-  const httpServer = app.listen(PORT, async () => {
+  app.listen(PORT, async () => {
     console.log(`[*] server running on port ${PORT}`);
     setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
@@ -1653,5 +1681,4 @@ if (IS_REGISTER_ONCE_CLI) {
       scheduleNextCycle(5000);
     }
   });
-  attachWsRelay(httpServer, isOwnerAuth);
 }
