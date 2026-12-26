@@ -49,6 +49,7 @@ app.use((req, res, next) => {
 const TARGET_URL = 'https://iptvload.org/free-iptv-trial-24-hours/';
 const REGISTER_INTERVAL_HOURS = 22;
 const RENDER_FALLBACK_HOURS = 23;
+const CYCLE_INTERVAL_HOURS = Number(process.env.CYCLE_INTERVAL_HOURS || RENDER_FALLBACK_HOURS);
 const IS_REGISTER_ONCE_CLI = process.argv.includes('--register-once');
 
 // random data pools
@@ -864,7 +865,9 @@ async function doRegistration(signal = null) {
             console.log(`[-] error saving creds to disk: ${e.message}`);
           }
 
-          const nextRun = new Date(Date.now() + REGISTER_INTERVAL_HOURS * 3600000);
+          await syncCredentialsAfterRegistration(activeCreds);
+
+          const nextRun = new Date(Date.now() + CYCLE_INTERVAL_HOURS * 3600000);
           nextRegistrationTime = nextRun;
           if (!IS_REGISTER_ONCE_CLI) {
             refreshEpgCache(true);
@@ -888,8 +891,8 @@ async function doRegistration(signal = null) {
         console.log(`[+]   Portal:              ${activeCreds.portalUrl || 'N/A'}`);
         console.log(`[+]   Regisztrálva:        ${formatBucharestTime(new Date(activeCreds.registeredAt))} (romániai idő)`);
         console.log(`[+]   Hátralévő próbaidő:  ${getRemainingTrialHours().toFixed(2)} óra (24h-ból)`);
-        console.log(`[+]   Következő generálás: ${formatBucharestTime(nextRegistrationTime)} (romániai idő, ${REGISTER_INTERVAL_HOURS} óra múlva)`);
-        console.log(`[+]   Generálási ciklus:   minden ${REGISTER_INTERVAL_HOURS} órában`);
+        console.log(`[+]   Következő generálás: ${formatBucharestTime(nextRegistrationTime)} (romániai idő, ${CYCLE_INTERVAL_HOURS} óra múlva)`);
+        console.log(`[+]   Generálási ciklus:   minden ${CYCLE_INTERVAL_HOURS} órában`);
         console.log(`[+] ═══════════════════════════════════════════════════════════════`);
         console.log(`[+] ACTIVE CREDENTIALS JSON:\n${JSON.stringify(activeCreds, null, 2)}`);
         return true;
@@ -963,6 +966,66 @@ try {
   }
 } catch (e) {
   console.log(`[-] error reading saved creds: ${e.message}`);
+}
+
+async function syncCredentialsAfterRegistration(creds) {
+  const renderUrl = (process.env.SYNC_RENDER_URL || '').trim();
+  if (renderUrl) {
+    try {
+      const resp = await fetch(renderUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(creds),
+        signal: AbortSignal.timeout(15000)
+      });
+      const text = await resp.text();
+      console.log(`[+] Render szinkron (${resp.status}): ${text.slice(0, 200)}`);
+    } catch (e) {
+      console.log(`[-] Render szinkron hiba: ${e.message}`);
+    }
+  }
+
+  if (process.env.SYNC_GITHUB === '1') {
+    let authPrefix = '';
+    try {
+      const authFile = process.env.GIT_AUTH_FILE || path.join(process.env.HOME || '/root', '.iptv_git_auth');
+      if (!fs.existsSync(authFile)) {
+        console.log(`[-] GitHub szinkron kihagyva: nincs hitelesítő fájl (${authFile})`);
+        return;
+      }
+      authPrefix = fs.readFileSync(authFile, 'utf8').trim();
+      if (!authPrefix) return;
+
+      const remoteUrl = `${authPrefix}/0szaby0-lab/iptv-auto-proxy-cloakbrowser.git`;
+      const serialized = JSON.stringify(creds, null, 2);
+      const runGit = (args) => new Promise((resolve, reject) => {
+        execFile('git', ['-C', __dirname, ...args], { timeout: 25000 }, (err, stdout, stderr) => {
+          if (err) {
+            const msg = String(stderr || err.message).split(authPrefix).join('***');
+            reject(new Error(msg));
+          } else {
+            resolve((stdout || '').trim());
+          }
+        });
+      });
+
+      await runGit(['checkout', '--', 'active_creds.json']).catch(() => {});
+      await runGit(['pull', '--ff-only', remoteUrl, 'main']).catch(() => {});
+      fs.writeFileSync(CREDS_FILE, serialized);
+      await runGit(['add', 'active_creds.json']);
+      const diffCode = await new Promise((resolve) => {
+        execFile('git', ['-C', __dirname, 'diff', '--cached', '--quiet'], (err) => resolve(err ? 1 : 0));
+      });
+      if (diffCode === 1) {
+        await runGit(['commit', '-m', `Auto-renew trial: ${creds.username}`]);
+        await runGit(['push', remoteUrl, 'main']);
+        console.log(`[+] GitHub szinkron sikeres (active_creds.json -> main).`);
+      }
+    } catch (e) {
+      const safeMsg = authPrefix ? String(e.message).split(authPrefix).join('***') : e.message;
+      console.log(`[-] GitHub szinkron hiba: ${safeMsg}`);
+    }
+  }
 }
 
 function extractCredentials(bodyText) {
@@ -1320,7 +1383,7 @@ function getStatusData() {
       age_minutes: epgMeta ? +((Date.now() - epgMeta.fetchedAt) / 60000).toFixed(1) : null
     },
     next_cycle: {
-      interval_hours: REGISTER_INTERVAL_HOURS,
+      interval_hours: CYCLE_INTERVAL_HOURS,
       active_account: activeCreds.username || 'nincs',
       active_registered_ro_time: activeCreds.registeredAt ? formatBucharestTime(new Date(activeCreds.registeredAt)) : null,
       next_registration_ro_time: nextRegistrationTime ? formatBucharestTime(nextRegistrationTime) : null,
@@ -1620,7 +1683,7 @@ let consecutiveRegFailures = 0;
 function getNextDelayMs(success) {
   if (success) {
     consecutiveRegFailures = 0;
-    return RENDER_FALLBACK_HOURS * 3600 * 1000;
+    return CYCLE_INTERVAL_HOURS * 3600 * 1000;
   }
   consecutiveRegFailures++;
   const backoffMinutes = Math.min(60, 10 * Math.pow(2, consecutiveRegFailures - 1));
@@ -1639,11 +1702,11 @@ function scheduleNextCycle(delayMs) {
   console.log(`[+] REGISZTRÁLVA:           ${activeCreds.registeredAt ? formatBucharestTime(new Date(activeCreds.registeredAt)) : 'N/A'} (romániai idő)`);
   console.log(`[+] HÁTRALÉVŐ PRÓBAIDŐ:     ${remaining.toFixed(2)} óra (24h-ból)`);
   console.log(`[+] KÖVETKEZŐ GENERÁLÁS:    ${formatBucharestTime(nextRegistrationTime)} (romániai idő, ${(delayMs / 3600000).toFixed(2)} óra múlva)`);
-  console.log(`[+] GENERÁLÁSI CIKLUS:      minden ${REGISTER_INTERVAL_HOURS} órában`);
+  console.log(`[+] GENERÁLÁSI CIKLUS:      minden ${CYCLE_INTERVAL_HOURS} órában`);
   console.log(`[+] ═══════════════════════════════════════════════════════════════\n`);
 
   registrationTimer = setTimeout(async () => {
-    console.log(`\n[*] Eljött az új generálás ideje (${REGISTER_INTERVAL_HOURS} órás ciklus)...`);
+    console.log(`\n[*] Eljött az új generálás ideje (${CYCLE_INTERVAL_HOURS} órás ciklus)...`);
     let success = false;
     try {
       success = await runRegistration();
@@ -1670,14 +1733,14 @@ if (IS_REGISTER_ONCE_CLI) {
     setInterval(() => { refreshEpgCache(true); }, 6 * 3600000);
 
     const regMs = activeCreds.registeredAt ? new Date(activeCreds.registeredAt).getTime() : 0;
-    const cycleTargetMs = regMs + (RENDER_FALLBACK_HOURS * 3600 * 1000);
+    const cycleTargetMs = regMs + (CYCLE_INTERVAL_HOURS * 3600 * 1000);
     const msUntilNext = cycleTargetMs - Date.now();
 
     if (activeCreds.username && activeCreds.password && msUntilNext > 60000) {
       refreshEpgCache();
       scheduleNextCycle(msUntilNext);
     } else {
-      console.log(`[*] Nincs érvényes vagy ${RENDER_FALLBACK_HOURS} órán belüli fiók betöltve, generálás 5 mp múlva...`);
+      console.log(`[*] Nincs érvényes vagy ${CYCLE_INTERVAL_HOURS} órán belüli fiók betöltve, generálás 5 mp múlva...`);
       scheduleNextCycle(5000);
     }
   });
