@@ -14,6 +14,7 @@ const { spawn, execFile } = require('child_process');
 const { solveTurnstileWithCloakBrowser, createTurnstileSession } = require('./solve_turnstile');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 // in-memory log buffer for /logs endpoint
