@@ -1,11 +1,11 @@
 {
-  "username": "iptvloadnyq3",
-  "password": "2ded01ec7e",
+  "username": "iptvloadprn3",
+  "password": "5a5dc1e2fe",
   "servers": [
     "http://cf.iptvload.link",
     "http://pro.loadshow.link",
     "http://tv.business-cdn-8k.com"
   ],
-  "portalUrl": "http://cf.iptvload.link/get.php?username=iptvloadnyq3&password=2ded01ec7e&type=m3u_plus&output=ts",
-  "registeredAt": "2026-12-27T21:32:15.429Z"
+  "portalUrl": "http://cf.iptvload.link/get.php?username=iptvloadprn3&password=5a5dc1e2fe&type=m3u_plus&output=ts",
+  "registeredAt": "2026-12-28T19:39:40.914Z"
 }
